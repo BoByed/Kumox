@@ -47,27 +47,22 @@ type ScalerConfig struct {
 	MaxJoinRetries                  int                `yaml:"max_join_retries" json:"max_join_retries"`
 }
 
-// ProxmoxNodeConfig defines connection settings for a single Proxmox VE host.
-type ProxmoxNodeConfig struct {
-	Name        string `yaml:"name" json:"name"`
-	APIURL      string `yaml:"api_url" json:"api_url"`
-	TokenID     string `yaml:"token_id" json:"token_id"`
-	TokenSecret string `yaml:"token_secret" json:"-"`
-}
-
 // ProxmoxConfig configures Proxmox VE cluster access and LXC template defaults.
 type ProxmoxConfig struct {
-	Nodes            []ProxmoxNodeConfig `yaml:"nodes" json:"nodes"`
-	InsecureTLS      bool                `yaml:"insecure_tls" json:"insecure_tls"`
-	TemplateVMID     int                 `yaml:"template_vmid" json:"template_vmid"`
-	VMIDRangeStart   int                 `yaml:"vmid_range_start" json:"vmid_range_start"`
-	VMIDRangeEnd     int                 `yaml:"vmid_range_end" json:"vmid_range_end"`
-	WorkerNamePrefix string              `yaml:"worker_name_prefix" json:"worker_name_prefix"`
-	NetworkBridge    string              `yaml:"network_bridge" json:"network_bridge"`
-	Storage          string              `yaml:"storage" json:"storage"`
-	Cores            int                 `yaml:"cores" json:"cores"`
-	MemoryMB         int                 `yaml:"memory_mb" json:"memory_mb"`
-	DiskGB           int                 `yaml:"disk_gb" json:"disk_gb"`
+	Endpoints        []string `yaml:"endpoints" json:"endpoints"`
+	TokenID          string   `yaml:"token_id" json:"token_id"`
+	TokenSecret      string   `yaml:"token_secret" json:"-"`
+	AllowedNodes     []string `yaml:"allowed_nodes" json:"allowed_nodes"`
+	InsecureTLS      bool     `yaml:"insecure_tls" json:"insecure_tls"`
+	TemplateVMID     int      `yaml:"template_vmid" json:"template_vmid"`
+	VMIDRangeStart   int      `yaml:"vmid_range_start" json:"vmid_range_start"`
+	VMIDRangeEnd     int      `yaml:"vmid_range_end" json:"vmid_range_end"`
+	WorkerNamePrefix string   `yaml:"worker_name_prefix" json:"worker_name_prefix"`
+	NetworkBridge    string   `yaml:"network_bridge" json:"network_bridge"`
+	Storage          string   `yaml:"storage" json:"storage"`
+	Cores            int      `yaml:"cores" json:"cores"`
+	MemoryMB         int      `yaml:"memory_mb" json:"memory_mb"`
+	DiskGB           int      `yaml:"disk_gb" json:"disk_gb"`
 }
 
 // KubernetesConfig configures Kubernetes cluster access and node management labels.
@@ -180,6 +175,14 @@ func (c *Config) Validate() error {
 	}
 	if c.Proxmox.WorkerNamePrefix == "" {
 		return errors.New("proxmox.worker_name_prefix must not be empty")
+	}
+	if c.Mode == "live" {
+		if len(c.Proxmox.Endpoints) == 0 {
+			return errors.New("proxmox.endpoints must not be empty in live mode")
+		}
+		if c.Proxmox.TokenID == "" || c.Proxmox.TokenSecret == "" {
+			return errors.New("proxmox.token_id and proxmox.token_secret must not be empty in live mode")
+		}
 	}
 	if c.Bootstrap.TokenTTL <= 0 || c.Bootstrap.PendingTTL <= 0 {
 		return errors.New("bootstrap TTL durations must be positive")

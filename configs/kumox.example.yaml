@@ -22,15 +22,14 @@ scaler:
   max_join_retries: 2
 
 proxmox:
-  nodes:
-    - name: "pve-1"
-      api_url: "https://192.168.31.11:8006/api2/json"
-      token_id: "kumox@pve!autoscaler"
-      token_secret: "REPLACE_WITH_TOKEN_SECRET"
-    - name: "pve-2"
-      api_url: "https://192.168.31.12:8006/api2/json"
-      token_id: "kumox@pve!autoscaler"
-      token_secret: "REPLACE_WITH_TOKEN_SECRET"
+  endpoints: # Proxmox VE Cluster API endpoints (failover order)
+    - "https://192.168.31.11:8006/api2/json"
+    - "https://192.168.31.12:8006/api2/json"
+  token_id: "kumox@pve!autoscaler"
+  token_secret: "REPLACE_WITH_TOKEN_SECRET"
+  allowed_nodes: # Leave empty to allow all online Proxmox cluster nodes
+    - "pve-1"
+    - "pve-2"
   insecure_tls: true
   template_vmid: 9000
   vmid_range_start: 200
