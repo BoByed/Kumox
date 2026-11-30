@@ -1,0 +1,237 @@
+package config
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"time"
+
+	"gopkg.in/yaml.v3"
+
+	"kumox/internal/model"
+)
+
+// Config holds all configuration sections for the Kumox autoscaler.
+type Config struct {
+	Mode       string           `yaml:"mode" json:"mode"`
+	Server     ServerConfig     `yaml:"server" json:"server"`
+	Scaler     ScalerConfig     `yaml:"scaler" json:"scaler"`
+	Proxmox    ProxmoxConfig    `yaml:"proxmox" json:"proxmox"`
+	Kubernetes KubernetesConfig `yaml:"kubernetes" json:"kubernetes"`
+	Prometheus PrometheusConfig `yaml:"prometheus" json:"prometheus"`
+	Bootstrap  BootstrapConfig  `yaml:"bootstrap" json:"bootstrap"`
+}
+
+// ServerConfig configures the HTTP and SSE API server.
+type ServerConfig struct {
+	ListenAddr string `yaml:"listen_addr" json:"listen_addr"`
+	StaticDir  string `yaml:"static_dir" json:"static_dir"`
+}
+
+// ScalerConfig configures the core autoscaler decision loop and safety guards.
+type ScalerConfig struct {
+	Enabled                         bool               `yaml:"enabled" json:"enabled"`
+	Strategy                        model.StrategyType `yaml:"strategy" json:"strategy"`
+	MinNodes                        int                `yaml:"min_nodes" json:"min_nodes"`
+	MaxNodes                        int                `yaml:"max_nodes" json:"max_nodes"`
+	ScaleUpCPUThreshold             float64            `yaml:"scale_up_cpu_threshold" json:"scale_up_cpu_threshold"`
+	ScaleUpMemoryThreshold          float64            `yaml:"scale_up_memory_threshold" json:"scale_up_memory_threshold"`
+	ScaleDownCPUThreshold           float64            `yaml:"scale_down_cpu_threshold" json:"scale_down_cpu_threshold"`
+	ScaleDownMemoryThreshold        float64            `yaml:"scale_down_memory_threshold" json:"scale_down_memory_threshold"`
+	PollingInterval                 time.Duration      `yaml:"polling_interval" json:"polling_interval"`
+	CooldownPeriod                  time.Duration      `yaml:"cooldown_period" json:"cooldown_period"`
+	ScaleDownStabilizationWindow    time.Duration      `yaml:"scale_down_stabilization_window" json:"scale_down_stabilization_window"`
+	NotReadyTimeout                 time.Duration      `yaml:"not_ready_timeout" json:"not_ready_timeout"`
+	JoinReadyTimeout                time.Duration      `yaml:"join_ready_timeout" json:"join_ready_timeout"`
+	ConsolidationHostMaxUtilization float64            `yaml:"consolidation_host_max_utilization" json:"consolidation_host_max_utilization"`
+	MaxJoinRetries                  int                `yaml:"max_join_retries" json:"max_join_retries"`
+}
+
+// ProxmoxNodeConfig defines connection settings for a single Proxmox VE host.
+type ProxmoxNodeConfig struct {
+	Name        string `yaml:"name" json:"name"`
+	APIURL      string `yaml:"api_url" json:"api_url"`
+	TokenID     string `yaml:"token_id" json:"token_id"`
+	TokenSecret string `yaml:"token_secret" json:"-"`
+}
+
+// ProxmoxConfig configures Proxmox VE cluster access and LXC template defaults.
+type ProxmoxConfig struct {
+	Nodes            []ProxmoxNodeConfig `yaml:"nodes" json:"nodes"`
+	InsecureTLS      bool                `yaml:"insecure_tls" json:"insecure_tls"`
+	TemplateVMID     int                 `yaml:"template_vmid" json:"template_vmid"`
+	VMIDRangeStart   int                 `yaml:"vmid_range_start" json:"vmid_range_start"`
+	VMIDRangeEnd     int                 `yaml:"vmid_range_end" json:"vmid_range_end"`
+	WorkerNamePrefix string              `yaml:"worker_name_prefix" json:"worker_name_prefix"`
+	NetworkBridge    string              `yaml:"network_bridge" json:"network_bridge"`
+	Storage          string              `yaml:"storage" json:"storage"`
+	Cores            int                 `yaml:"cores" json:"cores"`
+	MemoryMB         int                 `yaml:"memory_mb" json:"memory_mb"`
+	DiskGB           int                 `yaml:"disk_gb" json:"disk_gb"`
+}
+
+// KubernetesConfig configures Kubernetes cluster access and node management labels.
+type KubernetesConfig struct {
+	KubeconfigPath    string `yaml:"kubeconfig_path" json:"kubeconfig_path"`
+	APIServerEndpoint string `yaml:"api_server_endpoint" json:"api_server_endpoint"`
+	ManagedLabelKey   string `yaml:"managed_label_key" json:"managed_label_key"`
+	ManagedLabelValue string `yaml:"managed_label_value" json:"managed_label_value"`
+}
+
+// PrometheusConfig configures the Prometheus endpoint for PromQL queries.
+type PrometheusConfig struct {
+	URL     string        `yaml:"url" json:"url"`
+	Timeout time.Duration `yaml:"timeout" json:"timeout"`
+}
+
+// BootstrapConfig configures the pull-based node bootstrap endpoint.
+type BootstrapConfig struct {
+	SharedSecret string        `yaml:"shared_secret" json:"-"`
+	TokenTTL     time.Duration `yaml:"token_ttl" json:"token_ttl"`
+	PendingTTL   time.Duration `yaml:"pending_ttl" json:"pending_ttl"`
+}
+
+// DefaultConfig returns a Config populated with safe development defaults.
+func DefaultConfig() *Config {
+	return &Config{
+		Mode: "mock",
+		Server: ServerConfig{
+			ListenAddr: ":8080",
+			StaticDir:  "./web/dist",
+		},
+		Scaler: ScalerConfig{
+			Enabled:                         true,
+			Strategy:                        model.StrategyBalanced,
+			MinNodes:                        1,
+			MaxNodes:                        5,
+			ScaleUpCPUThreshold:             75,
+			ScaleUpMemoryThreshold:          75,
+			ScaleDownCPUThreshold:           30,
+			ScaleDownMemoryThreshold:        30,
+			PollingInterval:                 10 * time.Second,
+			CooldownPeriod:                  120 * time.Second,
+			ScaleDownStabilizationWindow:    180 * time.Second,
+			NotReadyTimeout:                 90 * time.Second,
+			JoinReadyTimeout:                180 * time.Second,
+			ConsolidationHostMaxUtilization: 80,
+			MaxJoinRetries:                  2,
+		},
+		Proxmox: ProxmoxConfig{
+			InsecureTLS:      true,
+			TemplateVMID:     9000,
+			VMIDRangeStart:   200,
+			VMIDRangeEnd:     299,
+			WorkerNamePrefix: "k8s-worker",
+			NetworkBridge:    "vmbr0",
+			Storage:          "local-lvm",
+			Cores:            2,
+			MemoryMB:         2048,
+			DiskGB:           20,
+		},
+		Kubernetes: KubernetesConfig{
+			APIServerEndpoint: "192.168.31.10:6443",
+			ManagedLabelKey:   "kumox.io/managed",
+			ManagedLabelValue: "true",
+		},
+		Prometheus: PrometheusConfig{
+			URL:     "http://192.168.31.10:9090",
+			Timeout: 5 * time.Second,
+		},
+		Bootstrap: BootstrapConfig{
+			SharedSecret: "kumox-dev-bootstrap-secret",
+			TokenTTL:     5 * time.Minute,
+			PendingTTL:   5 * time.Minute,
+		},
+	}
+}
+
+// Load reads a YAML config file overlaid onto DefaultConfig and validates it.
+// If path is empty, DefaultConfig is validated and returned directly.
+func Load(path string) (*Config, error) {
+	cfg := DefaultConfig()
+	if path != "" {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return nil, fmt.Errorf("read config %q: %w", path, err)
+		}
+		if err := yaml.Unmarshal(data, cfg); err != nil {
+			return nil, fmt.Errorf("parse config %q: %w", path, err)
+		}
+	}
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	return cfg, nil
+}
+
+// Validate verifies that configuration values are consistent and within bounds.
+func (c *Config) Validate() error {
+	if c.Mode != "mock" && c.Mode != "live" {
+		return fmt.Errorf("invalid mode %q: must be \"mock\" or \"live\"", c.Mode)
+	}
+	if c.Server.ListenAddr == "" {
+		return errors.New("server.listen_addr must not be empty")
+	}
+	if err := c.Scaler.Validate(); err != nil {
+		return err
+	}
+	if c.Proxmox.VMIDRangeStart <= 0 || c.Proxmox.VMIDRangeEnd < c.Proxmox.VMIDRangeStart {
+		return errors.New("proxmox vmid range is invalid")
+	}
+	if c.Proxmox.WorkerNamePrefix == "" {
+		return errors.New("proxmox.worker_name_prefix must not be empty")
+	}
+	if c.Bootstrap.TokenTTL <= 0 || c.Bootstrap.PendingTTL <= 0 {
+		return errors.New("bootstrap TTL durations must be positive")
+	}
+	return nil
+}
+
+// Validate checks ScalerConfig bounds and invariants.
+func (s ScalerConfig) Validate() error {
+	if s.Strategy != model.StrategyBalanced && s.Strategy != model.StrategyConsolidation {
+		return fmt.Errorf("invalid scaler.strategy %q", s.Strategy)
+	}
+	if s.MinNodes < 0 {
+		return errors.New("scaler.min_nodes must be >= 0")
+	}
+	if s.MaxNodes < s.MinNodes {
+		return errors.New("scaler.max_nodes must be >= scaler.min_nodes")
+	}
+	if err := validatePercent("scale_up_cpu_threshold", s.ScaleUpCPUThreshold); err != nil {
+		return err
+	}
+	if err := validatePercent("scale_up_memory_threshold", s.ScaleUpMemoryThreshold); err != nil {
+		return err
+	}
+	if err := validatePercent("scale_down_cpu_threshold", s.ScaleDownCPUThreshold); err != nil {
+		return err
+	}
+	if err := validatePercent("scale_down_memory_threshold", s.ScaleDownMemoryThreshold); err != nil {
+		return err
+	}
+	if err := validatePercent("consolidation_host_max_utilization", s.ConsolidationHostMaxUtilization); err != nil {
+		return err
+	}
+	if s.ScaleDownCPUThreshold >= s.ScaleUpCPUThreshold {
+		return errors.New("scale_down_cpu_threshold must be < scale_up_cpu_threshold")
+	}
+	if s.ScaleDownMemoryThreshold >= s.ScaleUpMemoryThreshold {
+		return errors.New("scale_down_memory_threshold must be < scale_up_memory_threshold")
+	}
+	if s.PollingInterval <= 0 || s.CooldownPeriod <= 0 || s.ScaleDownStabilizationWindow <= 0 ||
+		s.NotReadyTimeout <= 0 || s.JoinReadyTimeout <= 0 {
+		return errors.New("scaler durations must be positive")
+	}
+	if s.MaxJoinRetries < 0 {
+		return errors.New("scaler.max_join_retries must be >= 0")
+	}
+	return nil
+}
+
+func validatePercent(name string, v float64) error {
+	if v < 0 || v > 100 {
+		return fmt.Errorf("scaler.%s (%v) must be between 0 and 100", name, v)
+	}
+	return nil
+}

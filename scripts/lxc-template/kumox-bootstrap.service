@@ -1,0 +1,15 @@
+[Unit]
+Description=Kumox Kubernetes Worker Auto-Join (Pull-based Bootstrap)
+After=network-online.target containerd.service
+Wants=network-online.target
+ConditionPathExists=!/etc/kubernetes/kubelet.conf
+
+[Service]
+Type=oneshot
+Environment="KUMOX_URL=http://192.168.31.10:8080/api/internal/bootstrap"
+Environment="BOOTSTRAP_SECRET=CHANGE_ME_BOOTSTRAP_SECRET"
+ExecStart=/usr/local/bin/kumox-bootstrap.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

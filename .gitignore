@@ -1,0 +1,16 @@
+# Binaries
+kumox
+kumox.exe
+bin/
+
+# Local config with secrets
+configs/kumox.yaml
+
+# Frontend
+web/node_modules/
+web/dist/
+
+# Environment & Logs
+.env
+.env.*
+*.log

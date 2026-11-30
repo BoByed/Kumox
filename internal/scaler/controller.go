@@ -1,0 +1,564 @@
+package scaler
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"sort"
+	"sync"
+	"time"
+
+	"kumox/internal/bootstrap"
+	"kumox/internal/config"
+	"kumox/internal/k8s"
+	"kumox/internal/metrics"
+	"kumox/internal/model"
+	"kumox/internal/proxmox"
+)
+
+type mockNodeRegistrar interface {
+	RegisterMockNode(hostname string, vmid int, host string)
+}
+
+// Controller implements the Core Autoscaler Control Loop (Flowchart 3.2).
+type Controller struct {
+	logger    *slog.Logger
+	k8s       k8s.Client
+	proxmox   proxmox.Client
+	metrics   metrics.Client
+	bootstrap *bootstrap.Registry
+	events    *EventHub
+	stability *StabilityTracker
+
+	cfgMu  sync.RWMutex
+	mode   string
+	scaler config.ScalerConfig
+	pveCfg config.ProxmoxConfig
+
+	scaleMu         sync.Mutex
+	scalingInFlight bool
+
+	stateMu sync.RWMutex
+	state   model.ControllerStatus
+}
+
+// NewController constructs a new autoscaler Controller.
+func NewController(
+	logger *slog.Logger,
+	cfg *config.Config,
+	k8sClient k8s.Client,
+	pveClient proxmox.Client,
+	metricsClient metrics.Client,
+	bootstrapReg *bootstrap.Registry,
+	events *EventHub,
+) *Controller {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	if events == nil {
+		events = NewEventHub()
+	}
+
+	c := &Controller{
+		logger:    logger,
+		k8s:       k8sClient,
+		proxmox:   pveClient,
+		metrics:   metricsClient,
+		bootstrap: bootstrapReg,
+		events:    events,
+		stability: NewStabilityTracker(),
+		mode:      cfg.Mode,
+		scaler:    cfg.Scaler,
+		pveCfg:    cfg.Proxmox,
+	}
+	c.events.Publish(model.ScalingEvent{
+		Type:    model.EventInfo,
+		Message: fmt.Sprintf("Kumox controller initialized (mode=%s, strategy=%s)", cfg.Mode, cfg.Scaler.Strategy),
+	})
+	return c
+}
+
+// Run executes the control loop on the configured polling interval until ctx is canceled.
+func (c *Controller) Run(ctx context.Context) {
+	if err := c.Step(ctx); err != nil {
+		c.logger.Warn("initial controller step failed", "err", err)
+	}
+
+	interval := c.GetScalerConfig().PollingInterval
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			c.logger.Info("autoscaler control loop stopped")
+			return
+		case <-ticker.C:
+			if err := c.Step(ctx); err != nil {
+				c.logger.Warn("controller step failed", "err", err)
+			}
+		}
+	}
+}
+
+// Step performs one full cycle of telemetry collection, auto-healing, cooldown check,
+// and scale-out/scale-in evaluation.
+func (c *Controller) Step(ctx context.Context) error {
+	m, err := c.metrics.FetchClusterMetrics(ctx)
+	if err != nil {
+		c.emitError("Failed to fetch Prometheus metrics", err)
+		return err
+	}
+
+	workers, err := c.k8s.ListWorkers(ctx)
+	if err != nil {
+		c.emitError("Failed to list Kubernetes workers", err)
+		return err
+	}
+	sort.Slice(workers, func(i, j int) bool {
+		return workers[i].Name < workers[j].Name
+	})
+
+	pendingPods, err := c.k8s.CountPendingPods(ctx)
+	if err != nil {
+		c.emitError("Failed to count pending pods", err)
+		return err
+	}
+	if pendingPods > m.PendingPods {
+		m.PendingPods = pendingPods
+	}
+
+	hosts, err := c.proxmox.ListHosts(ctx)
+	if err != nil {
+		c.emitError("Failed to list Proxmox hosts", err)
+		return err
+	}
+	sort.Slice(hosts, func(i, j int) bool {
+		return hosts[i].Name < hosts[j].Name
+	})
+
+	sc := c.GetScalerConfig()
+	c.updateSnapshot(sc, m, hosts, workers)
+
+	if !sc.Enabled {
+		c.stability.ResetLowLoad()
+		return nil
+	}
+
+	// 1. Auto-Healing: detect NotReady managed worker exceeding NotReadyTimeout
+	if healed, healErr := c.checkAndHealUnhealthy(ctx, sc, workers, hosts); healErr != nil {
+		return healErr
+	} else if healed {
+		c.refreshSnapshot(ctx)
+		return nil
+	}
+
+	// 2. Cooldown guard
+	if c.stability.IsInCooldown(sc.CooldownPeriod) {
+		c.refreshSnapshot(ctx)
+		return nil
+	}
+
+	// 3. Scale-Out decision
+	highLoad := m.AvgCPUPercent > sc.ScaleUpCPUThreshold ||
+		m.AvgMemPercent > sc.ScaleUpMemoryThreshold ||
+		m.PendingPods > 0
+	if highLoad && len(workers) < sc.MaxNodes {
+		c.stability.ResetLowLoad()
+		reason := fmt.Sprintf("CPU=%.1f%% Mem=%.1f%% PendingPods=%d", m.AvgCPUPercent, m.AvgMemPercent, m.PendingPods)
+		if err := c.scaleOut(ctx, sc, hosts, reason); err != nil {
+			return err
+		}
+		c.refreshSnapshot(ctx)
+		return nil
+	}
+
+	// 4. Scale-In decision with Stabilization Window
+	lowLoad := m.AvgCPUPercent < sc.ScaleDownCPUThreshold &&
+		m.AvgMemPercent < sc.ScaleDownMemoryThreshold &&
+		m.PendingPods == 0
+	if lowLoad && len(workers) > sc.MinNodes {
+		c.stability.RecordLowLoad()
+		if c.stability.IsScaleDownStable(sc.ScaleDownStabilizationWindow) {
+			if err := c.scaleIn(ctx, workers, "sustained low utilization"); err != nil {
+				return err
+			}
+			c.refreshSnapshot(ctx)
+			return nil
+		}
+	} else {
+		c.stability.ResetLowLoad()
+	}
+
+	c.refreshSnapshot(ctx)
+	return nil
+}
+
+// ManualScaleOut triggers an immediate scale-out respecting MaxNodes.
+func (c *Controller) ManualScaleOut(ctx context.Context) error {
+	sc := c.GetScalerConfig()
+	workers, err := c.k8s.ListWorkers(ctx)
+	if err != nil {
+		return err
+	}
+	if len(workers) >= sc.MaxNodes {
+		return fmt.Errorf("cannot scale out: worker count (%d) already at max_nodes (%d)", len(workers), sc.MaxNodes)
+	}
+	hosts, err := c.proxmox.ListHosts(ctx)
+	if err != nil {
+		return err
+	}
+	if err := c.scaleOut(ctx, sc, hosts, "manual trigger"); err != nil {
+		return err
+	}
+	c.refreshSnapshot(ctx)
+	return nil
+}
+
+// ManualScaleIn triggers an immediate safe scale-in respecting MinNodes.
+func (c *Controller) ManualScaleIn(ctx context.Context) error {
+	sc := c.GetScalerConfig()
+	workers, err := c.k8s.ListWorkers(ctx)
+	if err != nil {
+		return err
+	}
+	if len(workers) <= sc.MinNodes {
+		return fmt.Errorf("cannot scale in: worker count (%d) already at min_nodes (%d)", len(workers), sc.MinNodes)
+	}
+	if err := c.scaleIn(ctx, workers, "manual trigger"); err != nil {
+		return err
+	}
+	c.refreshSnapshot(ctx)
+	return nil
+}
+
+// Snapshot returns the latest controller state snapshot for HTTP/SSE consumers.
+func (c *Controller) Snapshot() model.ControllerStatus {
+	c.stateMu.RLock()
+	st := c.state
+	c.stateMu.RUnlock()
+
+	sc := c.GetScalerConfig()
+	rem := c.stability.CooldownRemaining(sc.CooldownPeriod)
+	st.Mode = c.mode
+	st.Enabled = sc.Enabled
+	st.Strategy = sc.Strategy
+	st.MinNodes = sc.MinNodes
+	st.MaxNodes = sc.MaxNodes
+	st.ScaleUpCPUThreshold = sc.ScaleUpCPUThreshold
+	st.ScaleUpMemoryThreshold = sc.ScaleUpMemoryThreshold
+	st.ScaleDownCPUThreshold = sc.ScaleDownCPUThreshold
+	st.ScaleDownMemoryThreshold = sc.ScaleDownMemoryThreshold
+	st.InCooldown = rem > 0
+	st.CooldownRemainingSec = int(rem.Seconds())
+	st.LowLoadDurationSec = int(c.stability.LowLoadDuration().Seconds())
+	st.StabilizationWindowSec = int(sc.ScaleDownStabilizationWindow.Seconds())
+	st.PendingBootstraps = c.bootstrap.ListPending()
+	st.RecentEvents = c.events.Recent(50)
+
+	c.scaleMu.Lock()
+	st.ScalingInProgress = c.scalingInFlight
+	c.scaleMu.Unlock()
+
+	return st
+}
+
+// GetScalerConfig returns a thread-safe copy of the active ScalerConfig.
+func (c *Controller) GetScalerConfig() config.ScalerConfig {
+	c.cfgMu.RLock()
+	defer c.cfgMu.RUnlock()
+	return c.scaler
+}
+
+// UpdateRuntimeConfig validates and applies partial runtime configuration updates.
+func (c *Controller) UpdateRuntimeConfig(update model.RuntimeConfigUpdate) error {
+	c.cfgMu.Lock()
+	next := c.scaler
+	if update.Enabled != nil {
+		next.Enabled = *update.Enabled
+	}
+	if update.Strategy != nil {
+		next.Strategy = *update.Strategy
+	}
+	if update.MinNodes != nil {
+		next.MinNodes = *update.MinNodes
+	}
+	if update.MaxNodes != nil {
+		next.MaxNodes = *update.MaxNodes
+	}
+	if update.ScaleUpCPUThreshold != nil {
+		next.ScaleUpCPUThreshold = *update.ScaleUpCPUThreshold
+	}
+	if update.ScaleUpMemoryThreshold != nil {
+		next.ScaleUpMemoryThreshold = *update.ScaleUpMemoryThreshold
+	}
+	if update.ScaleDownCPUThreshold != nil {
+		next.ScaleDownCPUThreshold = *update.ScaleDownCPUThreshold
+	}
+	if update.ScaleDownMemoryThreshold != nil {
+		next.ScaleDownMemoryThreshold = *update.ScaleDownMemoryThreshold
+	}
+	if err := next.Validate(); err != nil {
+		c.cfgMu.Unlock()
+		return err
+	}
+	c.scaler = next
+	c.cfgMu.Unlock()
+
+	c.events.Publish(model.ScalingEvent{
+		Type:    model.EventConfigPatch,
+		Message: fmt.Sprintf("Updated runtime config: enabled=%v strategy=%s min=%d max=%d", next.Enabled, next.Strategy, next.MinNodes, next.MaxNodes),
+	})
+	return nil
+}
+
+func (c *Controller) checkAndHealUnhealthy(
+	ctx context.Context,
+	sc config.ScalerConfig,
+	workers []model.WorkerNode,
+	hosts []model.ProxmoxHost,
+) (bool, error) {
+	now := time.Now()
+	for _, w := range workers {
+		if !w.Managed || w.Ready || w.NotReadySince.IsZero() {
+			continue
+		}
+		if now.Sub(w.NotReadySince) < sc.NotReadyTimeout {
+			continue
+		}
+
+		c.events.Publish(model.ScalingEvent{
+			Type:     model.EventAutoHeal,
+			NodeName: w.Name,
+			HostName: w.ProxmoxHost,
+			VMID:     w.VMID,
+			Message:  fmt.Sprintf("Auto-healing NotReady node %s (VMID %d on %s)", w.Name, w.VMID, w.ProxmoxHost),
+		})
+
+		_ = c.k8s.DeleteNode(ctx, w.Name)
+		if w.VMID > 0 {
+			if err := c.proxmox.DestroyLXC(ctx, w.ProxmoxHost, w.VMID); err != nil {
+				c.emitError("Auto-heal failed to destroy LXC", err)
+				return true, err
+			}
+		}
+		// Trigger replacement node if below MaxNodes
+		if len(workers)-1 < sc.MaxNodes {
+			if err := c.scaleOut(ctx, sc, hosts, fmt.Sprintf("auto-heal replacement for %s", w.Name)); err != nil {
+				return true, err
+			}
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
+func (c *Controller) scaleOut(ctx context.Context, sc config.ScalerConfig, hosts []model.ProxmoxHost, reason string) error {
+	if !c.tryBeginScale() {
+		return errors.New("another scaling operation is already in progress")
+	}
+	defer c.endScale()
+
+	selector := NewHostSelector(sc.Strategy, sc.ConsolidationHostMaxUtilization)
+	maxAttempts := sc.MaxJoinRetries + 1
+	var lastErr error
+
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		targetHost, err := selector.SelectHost(hosts)
+		if err != nil {
+			c.emitError("Host selection failed", err)
+			return err
+		}
+
+		vmid, err := c.proxmox.NextAvailableVMID(ctx, c.pveCfg.VMIDRangeStart, c.pveCfg.VMIDRangeEnd)
+		if err != nil {
+			c.emitError("Failed to allocate VMID", err)
+			return err
+		}
+
+		hostname := fmt.Sprintf("%s-%d", c.pveCfg.WorkerNamePrefix, vmid)
+		c.bootstrap.RegisterPending(hostname, vmid, targetHost.Name)
+
+		c.events.Publish(model.ScalingEvent{
+			Type:     model.EventScaleOut,
+			NodeName: hostname,
+			HostName: targetHost.Name,
+			VMID:     vmid,
+			Message:  fmt.Sprintf("Scale-out attempt %d/%d: cloning %s (VMID %d) on %s (%s)", attempt, maxAttempts, hostname, vmid, targetHost.Name, reason),
+		})
+
+		err = c.proxmox.CloneAndStartLXC(ctx, proxmox.CloneOptions{
+			Host:         targetHost.Name,
+			TemplateVMID: c.pveCfg.TemplateVMID,
+			NewVMID:      vmid,
+			Hostname:     hostname,
+			Bridge:       c.pveCfg.NetworkBridge,
+			Storage:      c.pveCfg.Storage,
+			Cores:        c.pveCfg.Cores,
+			MemoryMB:     c.pveCfg.MemoryMB,
+			DiskGB:       c.pveCfg.DiskGB,
+		})
+		if err != nil {
+			c.bootstrap.RemovePending(hostname)
+			lastErr = err
+			c.emitError(fmt.Sprintf("CloneAndStartLXC failed for %s", hostname), err)
+			continue
+		}
+
+		// In mock mode, simulate the LXC pulling bootstrap config and joining K8s.
+		if c.mode == "mock" {
+			if _, ok := c.bootstrap.ConsumePending(hostname); ok {
+				if reg, isMock := c.k8s.(mockNodeRegistrar); isMock {
+					reg.RegisterMockNode(hostname, vmid, targetHost.Name)
+				}
+			}
+		}
+
+		if err := c.k8s.WaitNodeReady(ctx, hostname, sc.JoinReadyTimeout); err != nil {
+			c.bootstrap.RemovePending(hostname)
+			_ = c.proxmox.DestroyLXC(ctx, targetHost.Name, vmid)
+			lastErr = err
+			c.emitError(fmt.Sprintf("Node %s failed to become Ready; rolled back LXC %d", hostname, vmid), err)
+			continue
+		}
+
+		c.stability.RecordScaleAction()
+		c.events.Publish(model.ScalingEvent{
+			Type:     model.EventBootstrap,
+			NodeName: hostname,
+			HostName: targetHost.Name,
+			VMID:     vmid,
+			Message:  fmt.Sprintf("Node %s (VMID %d) joined cluster and is Ready", hostname, vmid),
+		})
+		return nil
+	}
+
+	return lastErr
+}
+
+func (c *Controller) scaleIn(ctx context.Context, workers []model.WorkerNode, reason string) error {
+	if !c.tryBeginScale() {
+		return errors.New("another scaling operation is already in progress")
+	}
+	defer c.endScale()
+
+	target := pickLowestLoadManagedWorker(workers)
+	if target == nil {
+		return errors.New("no managed worker eligible for scale-in")
+	}
+
+	safe, err := c.k8s.CanSafelyDrainPDB(ctx, target.Name)
+	if err != nil {
+		c.emitError(fmt.Sprintf("PDB check failed for %s", target.Name), err)
+		return err
+	}
+	if !safe {
+		c.events.Publish(model.ScalingEvent{
+			Type:     model.EventInfo,
+			NodeName: target.Name,
+			Message:  fmt.Sprintf("Scale-in skipped: PodDisruptionBudget blocks draining %s", target.Name),
+		})
+		return nil
+	}
+
+	c.events.Publish(model.ScalingEvent{
+		Type:     model.EventScaleIn,
+		NodeName: target.Name,
+		HostName: target.ProxmoxHost,
+		VMID:     target.VMID,
+		Message:  fmt.Sprintf("Scale-in: draining and removing %s (VMID %d on %s, %s)", target.Name, target.VMID, target.ProxmoxHost, reason),
+	})
+
+	if err := c.k8s.CordonNode(ctx, target.Name); err != nil {
+		c.emitError(fmt.Sprintf("Failed to cordon %s", target.Name), err)
+		return err
+	}
+	if err := c.k8s.DrainNode(ctx, target.Name); err != nil {
+		c.emitError(fmt.Sprintf("Failed to drain %s", target.Name), err)
+		return err
+	}
+	if err := c.k8s.DeleteNode(ctx, target.Name); err != nil {
+		c.emitError(fmt.Sprintf("Failed to delete node %s from Kubernetes", target.Name), err)
+		return err
+	}
+	if target.VMID > 0 {
+		if err := c.proxmox.DestroyLXC(ctx, target.ProxmoxHost, target.VMID); err != nil {
+			c.emitError(fmt.Sprintf("Failed to destroy LXC %d on %s", target.VMID, target.ProxmoxHost), err)
+			return err
+		}
+	}
+
+	c.stability.RecordScaleAction()
+	return nil
+}
+
+func pickLowestLoadManagedWorker(workers []model.WorkerNode) *model.WorkerNode {
+	var best *model.WorkerNode
+	bestScore := 0.0
+	for i := range workers {
+		w := &workers[i]
+		if !w.Managed {
+			continue
+		}
+		score := (w.CPUUsagePercent + w.MemUsagePercent) / 2.0
+		if best == nil || score < bestScore {
+			best = w
+			bestScore = score
+		}
+	}
+	return best
+}
+
+func (c *Controller) tryBeginScale() bool {
+	c.scaleMu.Lock()
+	defer c.scaleMu.Unlock()
+	if c.scalingInFlight {
+		return false
+	}
+	c.scalingInFlight = true
+	return true
+}
+
+func (c *Controller) endScale() {
+	c.scaleMu.Lock()
+	c.scalingInFlight = false
+	c.scaleMu.Unlock()
+}
+
+func (c *Controller) updateSnapshot(
+	sc config.ScalerConfig,
+	m model.ClusterMetrics,
+	hosts []model.ProxmoxHost,
+	workers []model.WorkerNode,
+) {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+
+	c.state.Metrics = m
+	c.state.ProxmoxHosts = hosts
+	c.state.Workers = workers
+	c.state.LastUpdated = time.Now()
+	_ = sc
+}
+
+func (c *Controller) refreshSnapshot(ctx context.Context) {
+	m, errM := c.metrics.FetchClusterMetrics(ctx)
+	workers, errW := c.k8s.ListWorkers(ctx)
+	hosts, errH := c.proxmox.ListHosts(ctx)
+	if errM != nil || errW != nil || errH != nil {
+		return
+	}
+	sort.Slice(workers, func(i, j int) bool { return workers[i].Name < workers[j].Name })
+	sort.Slice(hosts, func(i, j int) bool { return hosts[i].Name < hosts[j].Name })
+	c.updateSnapshot(c.GetScalerConfig(), m, hosts, workers)
+}
+
+func (c *Controller) emitError(prefix string, err error) {
+	msg := fmt.Sprintf("%s: %v", prefix, err)
+	c.logger.Error(prefix, "err", err)
+	c.events.Publish(model.ScalingEvent{
+		Type:    model.EventError,
+		Message: msg,
+	})
+}

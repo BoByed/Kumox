@@ -1,0 +1,58 @@
+mode: mock # "mock" for local simulation/dev, "live" for real Proxmox + Kubernetes + Prometheus
+
+server:
+  listen_addr: ":8080"
+  static_dir: "./web/dist"
+
+scaler:
+  enabled: true
+  strategy: "balanced" # "balanced" | "consolidation"
+  min_nodes: 1
+  max_nodes: 5
+  scale_up_cpu_threshold: 75.0
+  scale_up_memory_threshold: 75.0
+  scale_down_cpu_threshold: 30.0
+  scale_down_memory_threshold: 30.0
+  polling_interval: 10s
+  cooldown_period: 120s
+  scale_down_stabilization_window: 180s
+  not_ready_timeout: 90s
+  join_ready_timeout: 180s
+  consolidation_host_max_utilization: 80.0
+  max_join_retries: 2
+
+proxmox:
+  nodes:
+    - name: "pve-1"
+      api_url: "https://192.168.31.11:8006/api2/json"
+      token_id: "kumox@pve!autoscaler"
+      token_secret: "REPLACE_WITH_TOKEN_SECRET"
+    - name: "pve-2"
+      api_url: "https://192.168.31.12:8006/api2/json"
+      token_id: "kumox@pve!autoscaler"
+      token_secret: "REPLACE_WITH_TOKEN_SECRET"
+  insecure_tls: true
+  template_vmid: 9000
+  vmid_range_start: 200
+  vmid_range_end: 299
+  worker_name_prefix: "k8s-worker"
+  network_bridge: "vmbr0" # 192.168.31.0/24 via OPNsense DHCP
+  storage: "local-lvm"
+  cores: 2
+  memory_mb: 2048
+  disk_gb: 20
+
+kubernetes:
+  kubeconfig_path: "" # Empty uses in-cluster config or KUBECONFIG env
+  api_server_endpoint: "192.168.31.10:6443"
+  managed_label_key: "kumox.io/managed"
+  managed_label_value: "true"
+
+prometheus:
+  url: "http://192.168.31.10:9090"
+  timeout: 5s
+
+bootstrap:
+  shared_secret: "CHANGE_ME_BOOTSTRAP_SECRET"
+  token_ttl: 5m
+  pending_ttl: 5m
