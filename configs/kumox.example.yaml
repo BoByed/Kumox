@@ -32,6 +32,10 @@ proxmox:
     - "pve-2"
   insecure_tls: true
   template_vmid: 9000
+  # template_vmids: # Optional per-node template override for local-lvm
+  #   pve-1: 9000
+  #   pve-2: 9001
+  managed_tag: "kumox-managed"
   vmid_range_start: 200
   vmid_range_end: 299
   worker_name_prefix: "k8s-worker"
@@ -46,10 +50,15 @@ kubernetes:
   api_server_endpoint: "192.168.31.10:6443"
   managed_label_key: "kumox.io/managed"
   managed_label_value: "true"
+  drain_timeout: 2m
 
 prometheus:
   url: "http://192.168.31.10:9090"
   timeout: 5s
+  # cpu_query: '100 - (avg(rate(node_cpu_seconds_total{mode="idle"}[2m])) * 100)'
+  # memory_query: '(1 - avg(node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)) * 100'
+  # node_cpu_query: '100 - (avg by (instance, node, nodename) (rate(node_cpu_seconds_total{mode="idle"}[2m])) * 100)'
+  # node_memory_query: '(1 - (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)) * 100'
 
 bootstrap:
   shared_secret: "CHANGE_ME_BOOTSTRAP_SECRET"

@@ -49,34 +49,41 @@ type ScalerConfig struct {
 
 // ProxmoxConfig configures Proxmox VE cluster access and LXC template defaults.
 type ProxmoxConfig struct {
-	Endpoints        []string `yaml:"endpoints" json:"endpoints"`
-	TokenID          string   `yaml:"token_id" json:"token_id"`
-	TokenSecret      string   `yaml:"token_secret" json:"-"`
-	AllowedNodes     []string `yaml:"allowed_nodes" json:"allowed_nodes"`
-	InsecureTLS      bool     `yaml:"insecure_tls" json:"insecure_tls"`
-	TemplateVMID     int      `yaml:"template_vmid" json:"template_vmid"`
-	VMIDRangeStart   int      `yaml:"vmid_range_start" json:"vmid_range_start"`
-	VMIDRangeEnd     int      `yaml:"vmid_range_end" json:"vmid_range_end"`
-	WorkerNamePrefix string   `yaml:"worker_name_prefix" json:"worker_name_prefix"`
-	NetworkBridge    string   `yaml:"network_bridge" json:"network_bridge"`
-	Storage          string   `yaml:"storage" json:"storage"`
-	Cores            int      `yaml:"cores" json:"cores"`
-	MemoryMB         int      `yaml:"memory_mb" json:"memory_mb"`
-	DiskGB           int      `yaml:"disk_gb" json:"disk_gb"`
+	Endpoints        []string       `yaml:"endpoints" json:"endpoints"`
+	TokenID          string         `yaml:"token_id" json:"token_id"`
+	TokenSecret      string         `yaml:"token_secret" json:"-"`
+	AllowedNodes     []string       `yaml:"allowed_nodes" json:"allowed_nodes"`
+	InsecureTLS      bool           `yaml:"insecure_tls" json:"insecure_tls"`
+	TemplateVMID     int            `yaml:"template_vmid" json:"template_vmid"`
+	TemplateVMIDs    map[string]int `yaml:"template_vmids" json:"template_vmids,omitempty"`
+	ManagedTag       string         `yaml:"managed_tag" json:"managed_tag"`
+	VMIDRangeStart   int            `yaml:"vmid_range_start" json:"vmid_range_start"`
+	VMIDRangeEnd     int            `yaml:"vmid_range_end" json:"vmid_range_end"`
+	WorkerNamePrefix string         `yaml:"worker_name_prefix" json:"worker_name_prefix"`
+	NetworkBridge    string         `yaml:"network_bridge" json:"network_bridge"`
+	Storage          string         `yaml:"storage" json:"storage"`
+	Cores            int            `yaml:"cores" json:"cores"`
+	MemoryMB         int            `yaml:"memory_mb" json:"memory_mb"`
+	DiskGB           int            `yaml:"disk_gb" json:"disk_gb"`
 }
 
 // KubernetesConfig configures Kubernetes cluster access and node management labels.
 type KubernetesConfig struct {
-	KubeconfigPath    string `yaml:"kubeconfig_path" json:"kubeconfig_path"`
-	APIServerEndpoint string `yaml:"api_server_endpoint" json:"api_server_endpoint"`
-	ManagedLabelKey   string `yaml:"managed_label_key" json:"managed_label_key"`
-	ManagedLabelValue string `yaml:"managed_label_value" json:"managed_label_value"`
+	KubeconfigPath    string        `yaml:"kubeconfig_path" json:"kubeconfig_path"`
+	APIServerEndpoint string        `yaml:"api_server_endpoint" json:"api_server_endpoint"`
+	ManagedLabelKey   string        `yaml:"managed_label_key" json:"managed_label_key"`
+	ManagedLabelValue string        `yaml:"managed_label_value" json:"managed_label_value"`
+	DrainTimeout      time.Duration `yaml:"drain_timeout" json:"drain_timeout"`
 }
 
 // PrometheusConfig configures the Prometheus endpoint for PromQL queries.
 type PrometheusConfig struct {
-	URL     string        `yaml:"url" json:"url"`
-	Timeout time.Duration `yaml:"timeout" json:"timeout"`
+	URL             string        `yaml:"url" json:"url"`
+	Timeout         time.Duration `yaml:"timeout" json:"timeout"`
+	CPUQuery        string        `yaml:"cpu_query" json:"cpu_query"`
+	MemoryQuery     string        `yaml:"memory_query" json:"memory_query"`
+	NodeCPUQuery    string        `yaml:"node_cpu_query" json:"node_cpu_query"`
+	NodeMemoryQuery string        `yaml:"node_memory_query" json:"node_memory_query"`
 }
 
 // BootstrapConfig configures the pull-based node bootstrap endpoint.
@@ -114,6 +121,7 @@ func DefaultConfig() *Config {
 		Proxmox: ProxmoxConfig{
 			InsecureTLS:      true,
 			TemplateVMID:     9000,
+			ManagedTag:       "kumox-managed",
 			VMIDRangeStart:   200,
 			VMIDRangeEnd:     299,
 			WorkerNamePrefix: "k8s-worker",
@@ -127,10 +135,15 @@ func DefaultConfig() *Config {
 			APIServerEndpoint: "192.168.31.10:6443",
 			ManagedLabelKey:   "kumox.io/managed",
 			ManagedLabelValue: "true",
+			DrainTimeout:      2 * time.Minute,
 		},
 		Prometheus: PrometheusConfig{
-			URL:     "http://192.168.31.10:9090",
-			Timeout: 5 * time.Second,
+			URL:             "http://192.168.31.10:9090",
+			Timeout:         5 * time.Second,
+			CPUQuery:        `100 - (avg(rate(node_cpu_seconds_total{mode="idle"}[2m])) * 100)`,
+			MemoryQuery:     `(1 - avg(node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)) * 100`,
+			NodeCPUQuery:    `100 - (avg by (instance, node, nodename) (rate(node_cpu_seconds_total{mode="idle"}[2m])) * 100)`,
+			NodeMemoryQuery: `(1 - (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)) * 100`,
 		},
 		Bootstrap: BootstrapConfig{
 			SharedSecret: "kumox-dev-bootstrap-secret",
@@ -182,6 +195,15 @@ func (c *Config) Validate() error {
 		}
 		if c.Proxmox.TokenID == "" || c.Proxmox.TokenSecret == "" {
 			return errors.New("proxmox.token_id and proxmox.token_secret must not be empty in live mode")
+		}
+		if c.Kubernetes.APIServerEndpoint == "" {
+			return errors.New("kubernetes.api_server_endpoint must not be empty in live mode")
+		}
+		if c.Kubernetes.DrainTimeout <= 0 {
+			return errors.New("kubernetes.drain_timeout must be positive in live mode")
+		}
+		if c.Prometheus.URL == "" {
+			return errors.New("prometheus.url must not be empty in live mode")
 		}
 	}
 	if c.Bootstrap.TokenTTL <= 0 || c.Bootstrap.PendingTTL <= 0 {

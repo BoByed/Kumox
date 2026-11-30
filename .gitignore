@@ -6,6 +6,8 @@ bin/
 # Local config with secrets
 configs/*
 !configs/*.example.*
+configs/*.conf
+configs/*.kubeconfig
 
 # Frontend
 web/node_modules/

@@ -138,6 +138,8 @@ func (c *Controller) Step(ctx context.Context) error {
 		return hosts[i].Name < hosts[j].Name
 	})
 
+	c.enrichWorkerMetrics(ctx, workers)
+
 	sc := c.GetScalerConfig()
 	c.updateSnapshot(sc, m, hosts, workers)
 
@@ -423,6 +425,10 @@ func (c *Controller) scaleOut(ctx context.Context, sc config.ScalerConfig, hosts
 			continue
 		}
 
+		if err := c.k8s.LabelManagedNode(ctx, hostname, vmid, targetHost.Name); err != nil {
+			c.logger.Warn("failed to label managed worker node", "node", hostname, "err", err)
+		}
+
 		c.stability.RecordScaleAction()
 		c.events.Publish(model.ScalingEvent{
 			Type:     model.EventBootstrap,
@@ -551,7 +557,32 @@ func (c *Controller) refreshSnapshot(ctx context.Context) {
 	}
 	sort.Slice(workers, func(i, j int) bool { return workers[i].Name < workers[j].Name })
 	sort.Slice(hosts, func(i, j int) bool { return hosts[i].Name < hosts[j].Name })
+	c.enrichWorkerMetrics(ctx, workers)
 	c.updateSnapshot(c.GetScalerConfig(), m, hosts, workers)
+}
+
+func (c *Controller) enrichWorkerMetrics(ctx context.Context, workers []model.WorkerNode) {
+	if len(workers) == 0 {
+		return
+	}
+	nodeMetrics, err := c.metrics.FetchNodeMetrics(ctx)
+	if err != nil {
+		c.logger.Warn("failed to fetch per-node metrics", "err", err)
+		return
+	}
+	for i := range workers {
+		if nm, ok := nodeMetrics[workers[i].Name]; ok {
+			workers[i].CPUUsagePercent = nm.CPUUsagePercent
+			workers[i].MemUsagePercent = nm.MemUsagePercent
+			continue
+		}
+		if workers[i].IP != "" {
+			if nm, ok := nodeMetrics[workers[i].IP]; ok {
+				workers[i].CPUUsagePercent = nm.CPUUsagePercent
+				workers[i].MemUsagePercent = nm.MemUsagePercent
+			}
+		}
+	}
 }
 
 func (c *Controller) emitError(prefix string, err error) {

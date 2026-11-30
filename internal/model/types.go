@@ -46,6 +46,12 @@ type ClusterMetrics struct {
 	CollectedAt   time.Time `json:"collected_at"`
 }
 
+// NodeMetrics holds per-node CPU and memory utilization percentages.
+type NodeMetrics struct {
+	CPUUsagePercent float64 `json:"cpu_usage_percent"`
+	MemUsagePercent float64 `json:"mem_usage_percent"`
+}
+
 // EventType categorizes controller actions and telemetry updates.
 type EventType string
 

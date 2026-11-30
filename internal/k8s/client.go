@@ -18,4 +18,5 @@ type Client interface {
 	DrainNode(ctx context.Context, nodeName string) error
 	DeleteNode(ctx context.Context, nodeName string) error
 	WaitNodeReady(ctx context.Context, nodeName string, timeout time.Duration) error
+	LabelManagedNode(ctx context.Context, nodeName string, vmid int, proxmoxHost string) error
 }

@@ -125,6 +125,20 @@ func (m *MockClient) DeleteNode(_ context.Context, nodeName string) error {
 	return nil
 }
 
+func (m *MockClient) LabelManagedNode(_ context.Context, nodeName string, vmid int, proxmoxHost string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	w, ok := m.workers[nodeName]
+	if !ok {
+		return fmt.Errorf("node %q not found", nodeName)
+	}
+	w.Managed = true
+	w.VMID = vmid
+	w.ProxmoxHost = proxmoxHost
+	m.workers[nodeName] = w
+	return nil
+}
+
 func (m *MockClient) WaitNodeReady(ctx context.Context, nodeName string, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	for {
