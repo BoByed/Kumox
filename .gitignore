@@ -4,7 +4,8 @@ kumox.exe
 bin/
 
 # Local config with secrets
-configs/kumox.yaml
+configs/*
+!configs/*.example.*
 
 # Frontend
 web/node_modules/
@@ -13,4 +14,5 @@ web/dist/
 # Environment & Logs
 .env
 .env.*
+
 *.log
