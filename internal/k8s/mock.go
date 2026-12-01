@@ -106,6 +106,18 @@ func (m *MockClient) CordonNode(_ context.Context, nodeName string) error {
 	return nil
 }
 
+func (m *MockClient) UncordonNode(_ context.Context, nodeName string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	w, ok := m.workers[nodeName]
+	if !ok {
+		return fmt.Errorf("node %q not found", nodeName)
+	}
+	w.Unschedulable = false
+	m.workers[nodeName] = w
+	return nil
+}
+
 func (m *MockClient) DrainNode(_ context.Context, nodeName string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()

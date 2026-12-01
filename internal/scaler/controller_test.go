@@ -1,0 +1,81 @@
+package scaler
+
+import (
+	"context"
+	"errors"
+	"io"
+	"log/slog"
+	"testing"
+
+	"kumox/internal/bootstrap"
+	"kumox/internal/config"
+	"kumox/internal/k8s"
+	"kumox/internal/metrics"
+	"kumox/internal/proxmox"
+)
+
+type failingDrainK8sClient struct {
+	*k8s.MockClient
+	drainErr       error
+	uncordonCalled bool
+}
+
+func (f *failingDrainK8sClient) DrainNode(_ context.Context, _ string) error {
+	return f.drainErr
+}
+
+func (f *failingDrainK8sClient) UncordonNode(ctx context.Context, nodeName string) error {
+	f.uncordonCalled = true
+	return f.MockClient.UncordonNode(ctx, nodeName)
+}
+
+func TestScaleInAutoUncordonsOnDrainFailure(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Scaler.MinNodes = 1
+
+	baseK8s := k8s.NewMockClient()
+	k8sClient := &failingDrainK8sClient{
+		MockClient: baseK8s,
+		drainErr:   errors.New("timed out draining node"),
+	}
+	pveClient := proxmox.NewMockClient()
+	metricsClient := metrics.NewMockClient()
+	reg := bootstrap.NewRegistry(cfg.Bootstrap.SharedSecret, cfg.Bootstrap.PendingTTL)
+	hub := NewEventHub()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	ctrl := NewController(logger, cfg, k8sClient, pveClient, metricsClient, reg, hub)
+
+	err := ctrl.ManualScaleIn(context.Background())
+	if err == nil {
+		t.Fatal("expected ManualScaleIn to return drain error")
+	}
+	if !k8sClient.uncordonCalled {
+		t.Fatal("expected UncordonNode to be called after DrainNode failure")
+	}
+
+	workers, err := baseK8s.ListWorkers(context.Background())
+	if err != nil {
+		t.Fatalf("ListWorkers failed: %v", err)
+	}
+	if len(workers) != 2 {
+		t.Fatalf("expected all 2 workers to remain intact after failed drain, got %d", len(workers))
+	}
+	for _, w := range workers {
+		if w.Unschedulable {
+			t.Fatalf("expected worker %s to be uncordoned after drain rollback", w.Name)
+		}
+	}
+
+	hosts, err := pveClient.ListHosts(context.Background())
+	if err != nil {
+		t.Fatalf("ListHosts failed: %v", err)
+	}
+	totalLXC := 0
+	for _, h := range hosts {
+		totalLXC += h.ActiveLXCCount
+	}
+	if totalLXC != 2 {
+		t.Fatalf("expected both Proxmox LXCs to remain intact, got %d", totalLXC)
+	}
+}

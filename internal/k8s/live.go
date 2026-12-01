@@ -289,10 +289,23 @@ func (c *LiveClient) CanSafelyDrainPDB(ctx context.Context, nodeName string) (bo
 
 // CordonNode marks nodeName unschedulable.
 func (c *LiveClient) CordonNode(ctx context.Context, nodeName string) error {
-	patch := []byte(`{"spec":{"unschedulable":true}}`)
+	return c.setNodeUnschedulable(ctx, nodeName, true)
+}
+
+// UncordonNode marks nodeName schedulable again (rollback after a failed drain).
+func (c *LiveClient) UncordonNode(ctx context.Context, nodeName string) error {
+	return c.setNodeUnschedulable(ctx, nodeName, false)
+}
+
+func (c *LiveClient) setNodeUnschedulable(ctx context.Context, nodeName string, unschedulable bool) error {
+	patch := []byte(fmt.Sprintf(`{"spec":{"unschedulable":%t}}`, unschedulable))
 	_, err := c.clientset.CoreV1().Nodes().Patch(ctx, nodeName, types.StrategicMergePatchType, patch, metav1.PatchOptions{})
 	if err != nil {
-		return fmt.Errorf("cordon node %s: %w", nodeName, err)
+		action := "cordon"
+		if !unschedulable {
+			action = "uncordon"
+		}
+		return fmt.Errorf("%s node %s: %w", action, nodeName, err)
 	}
 	return nil
 }

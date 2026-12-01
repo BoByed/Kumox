@@ -613,6 +613,20 @@ func (c *Controller) scaleInLocked(ctx context.Context, workers []model.WorkerNo
 	}
 	if err := c.k8s.DrainNode(ctx, target.Name); err != nil {
 		c.emitError(fmt.Sprintf("Failed to drain %s", target.Name), err)
+		uncordonCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		if uErr := c.k8s.UncordonNode(uncordonCtx, target.Name); uErr != nil {
+			c.emitError(fmt.Sprintf("Failed to uncordon %s after drain failure", target.Name), uErr)
+		} else {
+			c.logger.Info("auto-uncordoned worker node after drain failure", "node", target.Name)
+			c.events.Publish(model.ScalingEvent{
+				Type:     model.EventInfo,
+				NodeName: target.Name,
+				HostName: target.ProxmoxHost,
+				VMID:     target.VMID,
+				Message:  fmt.Sprintf("Rolled back cordon on %s after drain failure", target.Name),
+			})
+		}
+		cancel()
 		return err
 	}
 	if err := c.k8s.DeleteNode(ctx, target.Name); err != nil {

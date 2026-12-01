@@ -15,6 +15,7 @@ type Client interface {
 	GetCACertHash(ctx context.Context) (string, error)
 	CanSafelyDrainPDB(ctx context.Context, nodeName string) (bool, error)
 	CordonNode(ctx context.Context, nodeName string) error
+	UncordonNode(ctx context.Context, nodeName string) error
 	DrainNode(ctx context.Context, nodeName string) error
 	DeleteNode(ctx context.Context, nodeName string) error
 	WaitNodeReady(ctx context.Context, nodeName string, timeout time.Duration) error

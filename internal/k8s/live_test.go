@@ -208,6 +208,17 @@ func TestLiveClientPDBCheckCordonLabelAndWaitReady(t *testing.T) {
 		t.Fatalf("unexpected node state after cordon+label: spec=%+v labels=%+v", node.Spec, node.Labels)
 	}
 
+	if err := client.UncordonNode(context.Background(), "k8s-worker-205"); err != nil {
+		t.Fatalf("UncordonNode failed: %v", err)
+	}
+	node, err = cs.CoreV1().Nodes().Get(context.Background(), "k8s-worker-205", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("Get node after uncordon failed: %v", err)
+	}
+	if node.Spec.Unschedulable {
+		t.Fatal("expected UncordonNode to reset spec.unschedulable to false")
+	}
+
 	if err := client.DeleteNode(context.Background(), "k8s-worker-205"); err != nil {
 		t.Fatalf("DeleteNode failed: %v", err)
 	}
