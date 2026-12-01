@@ -1,6 +1,6 @@
 # Binaries
-kumox
-kumox.exe
+/kumox
+/kumox.exe
 bin/
 
 # Local config with secrets
