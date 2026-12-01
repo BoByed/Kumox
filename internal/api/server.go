@@ -64,7 +64,7 @@ func NewServer(
 
 	s := &Server{
 		appCtx:     appCtx,
-		logger:     logger,
+		logger:     logger.With("component", "api"),
 		cfg:        cfg,
 		controller: controller,
 		events:     events,
@@ -207,9 +207,10 @@ func (s *Server) handleManualScaleIn(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
+	blog := s.logger.With("component", "bootstrap")
 	secret := r.Header.Get("X-Bootstrap-Secret")
 	if !s.bootstrap.VerifySecret(secret) {
-		s.logger.Warn("bootstrap request rejected: invalid secret", "remote", r.RemoteAddr)
+		blog.Warn("Bootstrap request rejected: invalid secret", "remote", r.RemoteAddr)
 		s.events.Publish(model.ScalingEvent{
 			Type:    model.EventError,
 			Message: fmt.Sprintf("Bootstrap request from %s rejected: invalid secret", r.RemoteAddr),
@@ -220,20 +221,20 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 
 	var req BootstrapRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		s.logger.Warn("bootstrap request rejected: invalid JSON", "remote", r.RemoteAddr, "err", err)
+		blog.Warn("Bootstrap request rejected: invalid JSON", "remote", r.RemoteAddr, "err", err)
 		writeError(w, http.StatusBadRequest, "invalid JSON payload")
 		return
 	}
 	hostname := strings.TrimSpace(req.Hostname)
 	if hostname == "" {
-		s.logger.Warn("bootstrap request rejected: missing hostname", "remote", r.RemoteAddr)
+		blog.Warn("Bootstrap request rejected: missing hostname", "remote", r.RemoteAddr)
 		writeError(w, http.StatusBadRequest, "hostname is required")
 		return
 	}
 
 	entry, ok := s.bootstrap.ConsumePending(hostname)
 	if !ok {
-		s.logger.Warn("bootstrap request rejected: hostname not authorized or expired", "hostname", hostname, "remote", r.RemoteAddr)
+		blog.Warn("Bootstrap request rejected: unauthorized or expired", "node", hostname, "remote", r.RemoteAddr)
 		s.events.Publish(model.ScalingEvent{
 			Type:     model.EventError,
 			NodeName: hostname,
@@ -245,7 +246,7 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 
 	token, err := s.k8s.CreateBootstrapToken(r.Context(), s.cfg.Bootstrap.TokenTTL)
 	if err != nil {
-		s.logger.Error("bootstrap token creation failed", "hostname", hostname, "err", err)
+		blog.Error("Bootstrap token creation failed", "node", hostname, "err", err)
 		s.events.Publish(model.ScalingEvent{
 			Type:     model.EventError,
 			NodeName: entry.Hostname,
@@ -258,7 +259,7 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	}
 	caHash, err := s.k8s.GetCACertHash(r.Context())
 	if err != nil {
-		s.logger.Error("bootstrap CA cert hash resolution failed", "hostname", hostname, "err", err)
+		blog.Error("Bootstrap CA cert hash resolution failed", "node", hostname, "err", err)
 		s.events.Publish(model.ScalingEvent{
 			Type:     model.EventError,
 			NodeName: entry.Hostname,
@@ -270,7 +271,7 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.logger.Info("issued one-time kubeadm bootstrap token", "hostname", entry.Hostname, "vmid", entry.VMID, "host", entry.Host, "remote", r.RemoteAddr)
+	blog.Info("Issued one-time bootstrap token", "node", entry.Hostname, "vmid", entry.VMID, "host", entry.Host, "remote", r.RemoteAddr)
 	s.events.Publish(model.ScalingEvent{
 		Type:     model.EventBootstrap,
 		NodeName: entry.Hostname,

@@ -34,6 +34,8 @@ Defined in [cmd/kumox/main.go](cmd/kumox/main.go):
 | :--- | :--- | :--- |
 | **`-config <path>`** | `""` *(auto-detect)* | Path to the YAML configuration file |
 | **`-check`** | `false` | Run a **read-only preflight connectivity check** against Proxmox, Kubernetes, and Prometheus, then exit |
+| **`-log-format <fmt>`** | `pretty` | Terminal log format: `pretty` (clean aligned + auto ANSI colors), `text` (logfmt), or `json` |
+| **`-log-level <lvl>`** | `info` | Minimum log level: `debug`, `info`, `warn`, or `error` |
 
 ### Usage Examples
 

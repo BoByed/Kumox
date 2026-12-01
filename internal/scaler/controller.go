@@ -59,6 +59,7 @@ func NewController(
 	if logger == nil {
 		logger = slog.Default()
 	}
+	logger = logger.With("component", "scaler")
 	if events == nil {
 		events = NewEventHub()
 	}
@@ -97,16 +98,16 @@ func (c *Controller) Run(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
-			c.logger.Info("autoscaler control loop stopped")
+			c.logger.Info("Autoscaler control loop stopped")
 			return
 		case newInterval := <-c.pollIntervalCh:
 			if newInterval > 0 {
 				ticker.Reset(newInterval)
-				c.logger.Info("updated controller polling interval", "interval", newInterval)
+				c.logger.Info("Polling interval updated", "interval", newInterval)
 			}
 		case <-ticker.C:
 			if err := c.Step(ctx); err != nil {
-				c.logger.Warn("controller step failed", "err", err)
+				c.logger.Warn("Controller step failed", "err", err)
 			}
 		}
 	}
@@ -263,9 +264,7 @@ func (c *Controller) StartManualScaleOut(bgCtx context.Context) error {
 
 	go func() {
 		defer c.endScale()
-		if err := c.scaleOutLocked(bgCtx, sc, hosts, "manual trigger"); err != nil {
-			c.logger.Error("async manual scale-out failed", "err", err)
-		}
+		_ = c.scaleOutLocked(bgCtx, sc, hosts, "manual trigger")
 		c.refreshSnapshot(bgCtx)
 	}()
 	return nil
@@ -322,9 +321,7 @@ func (c *Controller) StartManualScaleIn(bgCtx context.Context) error {
 
 	go func() {
 		defer c.endScale()
-		if err := c.scaleInLocked(bgCtx, workers, "manual trigger"); err != nil {
-			c.logger.Error("async manual scale-in failed", "err", err)
-		}
+		_ = c.scaleInLocked(bgCtx, workers, "manual trigger")
 		c.refreshSnapshot(bgCtx)
 	}()
 	return nil
@@ -534,6 +531,13 @@ func (c *Controller) UpdateRuntimeConfig(update model.RuntimeConfigUpdate) error
 	if savedPath != "" {
 		scope = fmt.Sprintf("saved to %s", savedPath)
 	}
+	c.logger.Info("Runtime config updated",
+		"scope", scope,
+		"enabled", nextFull.Scaler.Enabled,
+		"strategy", nextFull.Scaler.Strategy,
+		"min", nextFull.Scaler.MinNodes,
+		"max", nextFull.Scaler.MaxNodes,
+	)
 	c.events.Publish(model.ScalingEvent{
 		Type:    model.EventConfigPatch,
 		Message: fmt.Sprintf("Updated runtime config (%s): enabled=%v strategy=%s min=%d max=%d", scope, nextFull.Scaler.Enabled, nextFull.Scaler.Strategy, nextFull.Scaler.MinNodes, nextFull.Scaler.MaxNodes),
@@ -616,12 +620,11 @@ func (c *Controller) scaleOutLocked(ctx context.Context, sc config.ScalerConfig,
 		hostname := fmt.Sprintf("%s-%d", pve.WorkerNamePrefix, vmid)
 		c.bootstrap.RegisterPending(hostname, vmid, targetHost.Name)
 
-		c.logger.Info("starting scale-out LXC provisioning",
-			"attempt", attempt,
-			"max_attempts", maxAttempts,
-			"hostname", hostname,
+		c.logger.Info("Scale-out started",
+			"attempt", fmt.Sprintf("%d/%d", attempt, maxAttempts),
+			"node", hostname,
 			"vmid", vmid,
-			"target_host", targetHost.Name,
+			"host", targetHost.Name,
 			"reason", reason,
 		)
 		c.events.Publish(model.ScalingEvent{
@@ -656,10 +659,10 @@ func (c *Controller) scaleOutLocked(ctx context.Context, sc config.ScalerConfig,
 			continue
 		}
 
-		c.logger.Info("LXC provisioned and started; waiting for Kubernetes node Ready",
-			"hostname", hostname,
+		c.logger.Info("LXC started; waiting for node Ready",
+			"node", hostname,
 			"vmid", vmid,
-			"target_host", targetHost.Name,
+			"host", targetHost.Name,
 		)
 
 		// In mock mode, simulate the LXC pulling bootstrap config and joining K8s.
@@ -689,8 +692,8 @@ func (c *Controller) scaleOutLocked(ctx context.Context, sc config.ScalerConfig,
 		}
 
 		c.stability.RecordScaleAction()
-		c.logger.Info("worker node joined Kubernetes cluster and is Ready",
-			"hostname", hostname,
+		c.logger.Info("Worker joined and Ready",
+			"node", hostname,
 			"vmid", vmid,
 			"host", targetHost.Name,
 		)
@@ -735,7 +738,7 @@ func (c *Controller) scaleInLocked(ctx context.Context, workers []model.WorkerNo
 		return nil
 	}
 
-	c.logger.Info("starting safe scale-in",
+	c.logger.Info("Scale-in started",
 		"node", target.Name,
 		"vmid", target.VMID,
 		"host", target.ProxmoxHost,
@@ -759,7 +762,7 @@ func (c *Controller) scaleInLocked(ctx context.Context, workers []model.WorkerNo
 		if uErr := c.k8s.UncordonNode(uncordonCtx, target.Name); uErr != nil {
 			c.emitError(fmt.Sprintf("Failed to uncordon %s after drain failure", target.Name), uErr)
 		} else {
-			c.logger.Info("auto-uncordoned worker node after drain failure", "node", target.Name)
+			c.logger.Info("Auto-uncordoned node after drain failure", "node", target.Name)
 			c.events.Publish(model.ScalingEvent{
 				Type:     model.EventInfo,
 				NodeName: target.Name,
@@ -783,7 +786,7 @@ func (c *Controller) scaleInLocked(ctx context.Context, workers []model.WorkerNo
 	}
 
 	c.stability.RecordScaleAction()
-	c.logger.Info("scale-in completed", "node", target.Name, "vmid", target.VMID)
+	c.logger.Info("Scale-in completed", "node", target.Name, "vmid", target.VMID)
 	return nil
 }
 
