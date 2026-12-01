@@ -9,13 +9,17 @@ import (
 	"encoding/pem"
 	"math/big"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/clientcmd"
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 
@@ -268,6 +272,82 @@ func TestLiveClientCanSafelyDrainPDBMaxUnavailable1(t *testing.T) {
 	}
 	if safe {
 		t.Fatal("expected PDB with DisruptionsAllowed=0 to block drain")
+	}
+}
+
+func TestLiveClientDrainNodeRetriesOn429(t *testing.T) {
+	cs := fake.NewSimpleClientset(
+		&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "web-1", Namespace: "default"},
+			Spec:       corev1.PodSpec{NodeName: "k8s-worker-205"},
+			Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+		},
+		&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "web-2", Namespace: "default"},
+			Spec:       corev1.PodSpec{NodeName: "k8s-worker-205"},
+			Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+		},
+	)
+
+	var evictCalls atomic.Int32
+	cs.PrependReactor("create", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if action.GetSubresource() != "eviction" {
+			return false, nil, nil
+		}
+		createAct := action.(k8stesting.CreateAction)
+		ev := createAct.GetObject().(*policyv1.Eviction)
+		n := evictCalls.Add(1)
+		if n == 2 {
+			// Simulate PDB maxUnavailable: 1 rejecting the second eviction in the same pass.
+			return true, nil, apierrors.NewTooManyRequests("Cannot evict pod as it would violate the pod's disruption budget", 1)
+		}
+		if err := cs.Tracker().Delete(corev1.SchemeGroupVersion.WithResource("pods"), ev.Namespace, ev.Name); err != nil {
+			return true, nil, err
+		}
+		return true, ev, nil
+	})
+
+	client := NewLiveClientFromInterface(cs, nil, config.KubernetesConfig{
+		DrainTimeout: time.Second,
+	})
+	client.pollInterval = 5 * time.Millisecond
+
+	if err := client.DrainNode(context.Background(), "k8s-worker-205"); err != nil {
+		t.Fatalf("expected DrainNode to succeed after 429 retry, got: %v", err)
+	}
+	if evictCalls.Load() < 3 {
+		t.Fatalf("expected at least 3 eviction attempts (1 ok + 1 429 + 1 retry ok), got %d", evictCalls.Load())
+	}
+	pods, err := cs.CoreV1().Pods("default").List(context.Background(), metav1.ListOptions{})
+	if err != nil || len(pods.Items) != 0 {
+		t.Fatalf("expected 0 remaining pods after drain, got %d (err=%v)", len(pods.Items), err)
+	}
+}
+
+func TestLiveClientDrainNodeTimeoutOnPersistent429(t *testing.T) {
+	cs := fake.NewSimpleClientset(
+		&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "stuck-1", Namespace: "default"},
+			Spec:       corev1.PodSpec{NodeName: "k8s-worker-205"},
+			Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+		},
+	)
+
+	cs.PrependReactor("create", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if action.GetSubresource() != "eviction" {
+			return false, nil, nil
+		}
+		return true, nil, apierrors.NewTooManyRequests("PDB blocked", 1)
+	})
+
+	client := NewLiveClientFromInterface(cs, nil, config.KubernetesConfig{
+		DrainTimeout: 30 * time.Millisecond,
+	})
+	client.pollInterval = 5 * time.Millisecond
+
+	err := client.DrainNode(context.Background(), "k8s-worker-205")
+	if err == nil || !strings.Contains(err.Error(), "timed out draining node") {
+		t.Fatalf("expected timeout error on persistent 429, got: %v", err)
 	}
 }
 

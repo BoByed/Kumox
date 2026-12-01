@@ -297,24 +297,9 @@ func (c *LiveClient) CordonNode(ctx context.Context, nodeName string) error {
 	return nil
 }
 
-// DrainNode evicts all non-DaemonSet, non-mirror pods from nodeName and waits until removed.
+// DrainNode incrementally evicts all non-DaemonSet, non-mirror pods from nodeName,
+// retrying on 429 TooManyRequests (e.g. PDB maxUnavailable) until DrainTimeout expires.
 func (c *LiveClient) DrainNode(ctx context.Context, nodeName string) error {
-	evictable, err := c.listEvictablePodsOnNode(ctx, nodeName)
-	if err != nil {
-		return err
-	}
-	for _, p := range evictable {
-		eviction := &policyv1.Eviction{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      p.Name,
-				Namespace: p.Namespace,
-			},
-		}
-		if err := c.clientset.PolicyV1().Evictions(p.Namespace).Evict(ctx, eviction); err != nil && !apierrors.IsNotFound(err) {
-			return fmt.Errorf("evict pod %s/%s: %w", p.Namespace, p.Name, err)
-		}
-	}
-
 	deadline := time.Now().Add(c.cfg.DrainTimeout)
 	for {
 		remaining, err := c.listEvictablePodsOnNode(ctx, nodeName)
@@ -324,6 +309,32 @@ func (c *LiveClient) DrainNode(ctx context.Context, nodeName string) error {
 		if len(remaining) == 0 {
 			return nil
 		}
+
+		for _, p := range remaining {
+			if p.DeletionTimestamp != nil {
+				continue
+			}
+			eviction := &policyv1.Eviction{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      p.Name,
+					Namespace: p.Namespace,
+				},
+			}
+			err := c.clientset.PolicyV1().Evictions(p.Namespace).Evict(ctx, eviction)
+			if err == nil || apierrors.IsNotFound(err) || apierrors.IsTooManyRequests(err) {
+				continue
+			}
+			return fmt.Errorf("evict pod %s/%s: %w", p.Namespace, p.Name, err)
+		}
+
+		remaining, err = c.listEvictablePodsOnNode(ctx, nodeName)
+		if err != nil {
+			return err
+		}
+		if len(remaining) == 0 {
+			return nil
+		}
+
 		if time.Now().After(deadline) {
 			return fmt.Errorf("timed out draining node %s (%d pods remaining)", nodeName, len(remaining))
 		}
