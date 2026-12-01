@@ -140,6 +140,13 @@
       </div>
 
       <div class="flex items-center gap-3">
+        {#if status?.scaling_in_progress}
+          <span class="flex items-center gap-1.5 rounded-full border border-amber-500/40 bg-amber-500/15 px-3 py-1 text-xs font-medium text-amber-300">
+            <span class="h-2 w-2 animate-pulse rounded-full bg-amber-400"></span>
+            Scaling in progress...
+          </span>
+        {/if}
+
         <span class="rounded-full border border-slate-700 bg-slate-800 px-3 py-1 text-xs font-medium uppercase text-slate-300">
           Mode: {status?.mode ?? 'connecting'}
         </span>

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -19,6 +20,7 @@ import (
 
 // Server exposes REST, SSE, and pull-based bootstrap HTTP endpoints for Kumox.
 type Server struct {
+	appCtx     context.Context
 	logger     *slog.Logger
 	cfg        *config.Config
 	controller *scaler.Controller
@@ -42,6 +44,7 @@ type BootstrapResponse struct {
 
 // NewServer builds the HTTP router and server instance.
 func NewServer(
+	appCtx context.Context,
 	logger *slog.Logger,
 	cfg *config.Config,
 	controller *scaler.Controller,
@@ -49,11 +52,15 @@ func NewServer(
 	bootstrapReg *bootstrap.Registry,
 	k8sClient k8s.Client,
 ) *Server {
+	if appCtx == nil {
+		appCtx = context.Background()
+	}
 	if logger == nil {
 		logger = slog.Default()
 	}
 
 	s := &Server{
+		appCtx:     appCtx,
 		logger:     logger,
 		cfg:        cfg,
 		controller: controller,
@@ -180,57 +187,87 @@ func (s *Server) handlePatchConfig(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.controller.Snapshot())
 }
 
-func (s *Server) handleManualScaleOut(w http.ResponseWriter, r *http.Request) {
-	if err := s.controller.ManualScaleOut(r.Context()); err != nil {
+func (s *Server) handleManualScaleOut(w http.ResponseWriter, _ *http.Request) {
+	if err := s.controller.StartManualScaleOut(s.appCtx); err != nil {
 		writeError(w, http.StatusConflict, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, s.controller.Snapshot())
+	writeJSON(w, http.StatusAccepted, s.controller.Snapshot())
 }
 
-func (s *Server) handleManualScaleIn(w http.ResponseWriter, r *http.Request) {
-	if err := s.controller.ManualScaleIn(r.Context()); err != nil {
+func (s *Server) handleManualScaleIn(w http.ResponseWriter, _ *http.Request) {
+	if err := s.controller.StartManualScaleIn(s.appCtx); err != nil {
 		writeError(w, http.StatusConflict, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, s.controller.Snapshot())
+	writeJSON(w, http.StatusAccepted, s.controller.Snapshot())
 }
 
 func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	secret := r.Header.Get("X-Bootstrap-Secret")
 	if !s.bootstrap.VerifySecret(secret) {
+		s.logger.Warn("bootstrap request rejected: invalid secret", "remote", r.RemoteAddr)
+		s.events.Publish(model.ScalingEvent{
+			Type:    model.EventError,
+			Message: fmt.Sprintf("Bootstrap request from %s rejected: invalid secret", r.RemoteAddr),
+		})
 		writeError(w, http.StatusUnauthorized, "invalid bootstrap secret")
 		return
 	}
 
 	var req BootstrapRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		s.logger.Warn("bootstrap request rejected: invalid JSON", "remote", r.RemoteAddr, "err", err)
 		writeError(w, http.StatusBadRequest, "invalid JSON payload")
 		return
 	}
 	hostname := strings.TrimSpace(req.Hostname)
 	if hostname == "" {
+		s.logger.Warn("bootstrap request rejected: missing hostname", "remote", r.RemoteAddr)
 		writeError(w, http.StatusBadRequest, "hostname is required")
 		return
 	}
 
 	entry, ok := s.bootstrap.ConsumePending(hostname)
 	if !ok {
+		s.logger.Warn("bootstrap request rejected: hostname not authorized or expired", "hostname", hostname, "remote", r.RemoteAddr)
+		s.events.Publish(model.ScalingEvent{
+			Type:     model.EventError,
+			NodeName: hostname,
+			Message:  fmt.Sprintf("Bootstrap request for %s from %s rejected: not authorized or expired", hostname, r.RemoteAddr),
+		})
 		writeError(w, http.StatusForbidden, "hostname is not authorized or pending registration expired")
 		return
 	}
 
 	token, err := s.k8s.CreateBootstrapToken(r.Context(), s.cfg.Bootstrap.TokenTTL)
 	if err != nil {
+		s.logger.Error("bootstrap token creation failed", "hostname", hostname, "err", err)
+		s.events.Publish(model.ScalingEvent{
+			Type:     model.EventError,
+			NodeName: entry.Hostname,
+			HostName: entry.Host,
+			VMID:     entry.VMID,
+			Message:  fmt.Sprintf("Failed to create bootstrap token for %s: %v", entry.Hostname, err),
+		})
 		writeError(w, http.StatusInternalServerError, fmt.Sprintf("failed to create bootstrap token: %v", err))
 		return
 	}
 	caHash, err := s.k8s.GetCACertHash(r.Context())
 	if err != nil {
+		s.logger.Error("bootstrap CA cert hash resolution failed", "hostname", hostname, "err", err)
+		s.events.Publish(model.ScalingEvent{
+			Type:     model.EventError,
+			NodeName: entry.Hostname,
+			HostName: entry.Host,
+			VMID:     entry.VMID,
+			Message:  fmt.Sprintf("Failed to resolve CA cert hash for %s: %v", entry.Hostname, err),
+		})
 		writeError(w, http.StatusInternalServerError, fmt.Sprintf("failed to resolve CA cert hash: %v", err))
 		return
 	}
 
+	s.logger.Info("issued one-time kubeadm bootstrap token", "hostname", entry.Hostname, "vmid", entry.VMID, "host", entry.Host, "remote", r.RemoteAddr)
 	s.events.Publish(model.ScalingEvent{
 		Type:     model.EventBootstrap,
 		NodeName: entry.Hostname,

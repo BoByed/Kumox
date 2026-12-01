@@ -197,8 +197,13 @@ func (c *Controller) Step(ctx context.Context) error {
 	return nil
 }
 
-// ManualScaleOut triggers an immediate scale-out respecting MaxNodes.
+// ManualScaleOut triggers a synchronous scale-out respecting MaxNodes.
 func (c *Controller) ManualScaleOut(ctx context.Context) error {
+	if !c.tryBeginScale() {
+		return errors.New("another scaling operation is already in progress")
+	}
+	defer c.endScale()
+
 	sc := c.GetScalerConfig()
 	workers, err := c.k8s.ListWorkers(ctx)
 	if err != nil {
@@ -211,15 +216,58 @@ func (c *Controller) ManualScaleOut(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if err := c.scaleOut(ctx, sc, hosts, "manual trigger"); err != nil {
+	if err := c.scaleOutLocked(ctx, sc, hosts, "manual trigger"); err != nil {
 		return err
 	}
 	c.refreshSnapshot(ctx)
 	return nil
 }
 
-// ManualScaleIn triggers an immediate safe scale-in respecting MinNodes.
+// StartManualScaleOut validates preconditions synchronously and executes scale-out asynchronously on bgCtx.
+func (c *Controller) StartManualScaleOut(bgCtx context.Context) error {
+	if bgCtx == nil {
+		bgCtx = context.Background()
+	}
+	if !c.tryBeginScale() {
+		return errors.New("another scaling operation is already in progress")
+	}
+
+	checkCtx, cancel := context.WithTimeout(bgCtx, 10*time.Second)
+	defer cancel()
+
+	sc := c.GetScalerConfig()
+	workers, err := c.k8s.ListWorkers(checkCtx)
+	if err != nil {
+		c.endScale()
+		return err
+	}
+	if len(workers) >= sc.MaxNodes {
+		c.endScale()
+		return fmt.Errorf("cannot scale out: worker count (%d) already at max_nodes (%d)", len(workers), sc.MaxNodes)
+	}
+	hosts, err := c.proxmox.ListHosts(checkCtx)
+	if err != nil {
+		c.endScale()
+		return err
+	}
+
+	go func() {
+		defer c.endScale()
+		if err := c.scaleOutLocked(bgCtx, sc, hosts, "manual trigger"); err != nil {
+			c.logger.Error("async manual scale-out failed", "err", err)
+		}
+		c.refreshSnapshot(bgCtx)
+	}()
+	return nil
+}
+
+// ManualScaleIn triggers a synchronous safe scale-in respecting MinNodes.
 func (c *Controller) ManualScaleIn(ctx context.Context) error {
+	if !c.tryBeginScale() {
+		return errors.New("another scaling operation is already in progress")
+	}
+	defer c.endScale()
+
 	sc := c.GetScalerConfig()
 	workers, err := c.k8s.ListWorkers(ctx)
 	if err != nil {
@@ -228,10 +276,47 @@ func (c *Controller) ManualScaleIn(ctx context.Context) error {
 	if len(workers) <= sc.MinNodes {
 		return fmt.Errorf("cannot scale in: worker count (%d) already at min_nodes (%d)", len(workers), sc.MinNodes)
 	}
-	if err := c.scaleIn(ctx, workers, "manual trigger"); err != nil {
+	if err := c.scaleInLocked(ctx, workers, "manual trigger"); err != nil {
 		return err
 	}
 	c.refreshSnapshot(ctx)
+	return nil
+}
+
+// StartManualScaleIn validates preconditions synchronously and executes safe scale-in asynchronously on bgCtx.
+func (c *Controller) StartManualScaleIn(bgCtx context.Context) error {
+	if bgCtx == nil {
+		bgCtx = context.Background()
+	}
+	if !c.tryBeginScale() {
+		return errors.New("another scaling operation is already in progress")
+	}
+
+	checkCtx, cancel := context.WithTimeout(bgCtx, 10*time.Second)
+	defer cancel()
+
+	sc := c.GetScalerConfig()
+	workers, err := c.k8s.ListWorkers(checkCtx)
+	if err != nil {
+		c.endScale()
+		return err
+	}
+	if len(workers) <= sc.MinNodes {
+		c.endScale()
+		return fmt.Errorf("cannot scale in: worker count (%d) already at min_nodes (%d)", len(workers), sc.MinNodes)
+	}
+	if pickLowestLoadManagedWorker(workers) == nil {
+		c.endScale()
+		return errors.New("no managed worker eligible for scale-in")
+	}
+
+	go func() {
+		defer c.endScale()
+		if err := c.scaleInLocked(bgCtx, workers, "manual trigger"); err != nil {
+			c.logger.Error("async manual scale-in failed", "err", err)
+		}
+		c.refreshSnapshot(bgCtx)
+	}()
 	return nil
 }
 
@@ -361,12 +446,19 @@ func (c *Controller) scaleOut(ctx context.Context, sc config.ScalerConfig, hosts
 		return errors.New("another scaling operation is already in progress")
 	}
 	defer c.endScale()
+	return c.scaleOutLocked(ctx, sc, hosts, reason)
+}
 
+func (c *Controller) scaleOutLocked(ctx context.Context, sc config.ScalerConfig, hosts []model.ProxmoxHost, reason string) error {
 	selector := NewHostSelector(sc.Strategy, sc.ConsolidationHostMaxUtilization)
 	maxAttempts := sc.MaxJoinRetries + 1
 	var lastErr error
 
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
 		targetHost, err := selector.SelectHost(hosts)
 		if err != nil {
 			c.emitError("Host selection failed", err)
@@ -382,6 +474,14 @@ func (c *Controller) scaleOut(ctx context.Context, sc config.ScalerConfig, hosts
 		hostname := fmt.Sprintf("%s-%d", c.pveCfg.WorkerNamePrefix, vmid)
 		c.bootstrap.RegisterPending(hostname, vmid, targetHost.Name)
 
+		c.logger.Info("starting scale-out LXC provisioning",
+			"attempt", attempt,
+			"max_attempts", maxAttempts,
+			"hostname", hostname,
+			"vmid", vmid,
+			"target_host", targetHost.Name,
+			"reason", reason,
+		)
 		c.events.Publish(model.ScalingEvent{
 			Type:     model.EventScaleOut,
 			NodeName: hostname,
@@ -403,10 +503,22 @@ func (c *Controller) scaleOut(ctx context.Context, sc config.ScalerConfig, hosts
 		})
 		if err != nil {
 			c.bootstrap.RemovePending(hostname)
+			cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			_ = c.proxmox.DestroyLXC(cleanupCtx, "", vmid)
+			cancel()
 			lastErr = err
 			c.emitError(fmt.Sprintf("CloneAndStartLXC failed for %s", hostname), err)
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			continue
 		}
+
+		c.logger.Info("LXC provisioned and started; waiting for Kubernetes node Ready",
+			"hostname", hostname,
+			"vmid", vmid,
+			"target_host", targetHost.Name,
+		)
 
 		// In mock mode, simulate the LXC pulling bootstrap config and joining K8s.
 		if c.mode == "mock" {
@@ -419,9 +531,14 @@ func (c *Controller) scaleOut(ctx context.Context, sc config.ScalerConfig, hosts
 
 		if err := c.k8s.WaitNodeReady(ctx, hostname, sc.JoinReadyTimeout); err != nil {
 			c.bootstrap.RemovePending(hostname)
-			_ = c.proxmox.DestroyLXC(ctx, targetHost.Name, vmid)
+			cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			_ = c.proxmox.DestroyLXC(cleanupCtx, "", vmid)
+			cancel()
 			lastErr = err
 			c.emitError(fmt.Sprintf("Node %s failed to become Ready; rolled back LXC %d", hostname, vmid), err)
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			continue
 		}
 
@@ -430,6 +547,11 @@ func (c *Controller) scaleOut(ctx context.Context, sc config.ScalerConfig, hosts
 		}
 
 		c.stability.RecordScaleAction()
+		c.logger.Info("worker node joined Kubernetes cluster and is Ready",
+			"hostname", hostname,
+			"vmid", vmid,
+			"host", targetHost.Name,
+		)
 		c.events.Publish(model.ScalingEvent{
 			Type:     model.EventBootstrap,
 			NodeName: hostname,
@@ -448,7 +570,10 @@ func (c *Controller) scaleIn(ctx context.Context, workers []model.WorkerNode, re
 		return errors.New("another scaling operation is already in progress")
 	}
 	defer c.endScale()
+	return c.scaleInLocked(ctx, workers, reason)
+}
 
+func (c *Controller) scaleInLocked(ctx context.Context, workers []model.WorkerNode, reason string) error {
 	target := pickLowestLoadManagedWorker(workers)
 	if target == nil {
 		return errors.New("no managed worker eligible for scale-in")
@@ -468,6 +593,12 @@ func (c *Controller) scaleIn(ctx context.Context, workers []model.WorkerNode, re
 		return nil
 	}
 
+	c.logger.Info("starting safe scale-in",
+		"node", target.Name,
+		"vmid", target.VMID,
+		"host", target.ProxmoxHost,
+		"reason", reason,
+	)
 	c.events.Publish(model.ScalingEvent{
 		Type:     model.EventScaleIn,
 		NodeName: target.Name,
@@ -496,6 +627,7 @@ func (c *Controller) scaleIn(ctx context.Context, workers []model.WorkerNode, re
 	}
 
 	c.stability.RecordScaleAction()
+	c.logger.Info("scale-in completed", "node", target.Name, "vmid", target.VMID)
 	return nil
 }
 

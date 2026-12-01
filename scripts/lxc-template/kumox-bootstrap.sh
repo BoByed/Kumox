@@ -14,16 +14,20 @@ if [ ! -e /dev/kmsg ]; then
 fi
 
 # Retry requesting one-time bootstrap token from Kumox Controller
+TMP_BODY="$(mktemp)"
+TMP_ERR="$(mktemp)"
+trap 'rm -f "$TMP_BODY" "$TMP_ERR"' EXIT
+
 for attempt in $(seq 1 30); do
-  RESP="$(curl -fsS -X POST "$KUMOX_URL" \
+  HTTP_CODE="$(curl -sS --max-time 5 -o "$TMP_BODY" -w "%{http_code}" -X POST "$KUMOX_URL" \
     -H "Content-Type: application/json" \
     -H "X-Bootstrap-Secret: $BOOTSTRAP_SECRET" \
-    -d "{\"hostname\":\"$HOSTNAME\"}" 2>/dev/null || true)"
+    -d "{\"hostname\":\"$HOSTNAME\"}" 2>"$TMP_ERR" || echo "000")"
 
-  if [ -n "$RESP" ]; then
-    APISERVER="$(echo "$RESP" | jq -r '.apiserver')"
-    TOKEN="$(echo "$RESP" | jq -r '.token')"
-    CA_HASH="$(echo "$RESP" | jq -r '.ca_cert_hash')"
+  if [ "$HTTP_CODE" = "200" ]; then
+    APISERVER="$(jq -r '.apiserver' "$TMP_BODY")"
+    TOKEN="$(jq -r '.token' "$TMP_BODY")"
+    CA_HASH="$(jq -r '.ca_cert_hash' "$TMP_BODY")"
 
     if [ -n "$TOKEN" ] && [ "$TOKEN" != "null" ]; then
       echo "Joining Kubernetes cluster at $APISERVER as $HOSTNAME..."
@@ -33,9 +37,13 @@ for attempt in $(seq 1 30); do
         --node-name "$HOSTNAME"
       exit 0
     fi
+    echo "Unexpected 200 payload from $KUMOX_URL: $(cat "$TMP_BODY")" >&2
+  elif [ "$HTTP_CODE" = "000" ]; then
+    echo "Waiting for Kumox bootstrap (attempt $attempt/30): curl error: $(tr '\n' ' ' < "$TMP_ERR")" >&2
+  else
+    echo "Waiting for Kumox bootstrap (attempt $attempt/30): HTTP $HTTP_CODE: $(tr '\n' ' ' < "$TMP_BODY")" >&2
   fi
 
-  echo "Waiting for Kumox bootstrap authorization (attempt $attempt/30)..."
   sleep 3
 done
 
