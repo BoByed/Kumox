@@ -79,3 +79,62 @@ func TestScaleInAutoUncordonsOnDrainFailure(t *testing.T) {
 		t.Fatalf("expected both Proxmox LXCs to remain intact, got %d", totalLXC)
 	}
 }
+
+type orderRecordingK8s struct {
+	*k8s.MockClient
+	events *[]string
+}
+
+func (o *orderRecordingK8s) CordonNode(ctx context.Context, nodeName string) error {
+	*o.events = append(*o.events, "cordon")
+	return o.MockClient.CordonNode(ctx, nodeName)
+}
+
+func (o *orderRecordingK8s) DrainNode(ctx context.Context, nodeName string) error {
+	*o.events = append(*o.events, "drain")
+	return o.MockClient.DrainNode(ctx, nodeName)
+}
+
+func (o *orderRecordingK8s) DeleteNode(ctx context.Context, nodeName string) error {
+	*o.events = append(*o.events, "delete_node")
+	return o.MockClient.DeleteNode(ctx, nodeName)
+}
+
+type orderRecordingProxmox struct {
+	*proxmox.MockClient
+	events *[]string
+}
+
+func (o *orderRecordingProxmox) DestroyLXC(ctx context.Context, host string, vmid int) error {
+	*o.events = append(*o.events, "destroy_lxc")
+	return o.MockClient.DestroyLXC(ctx, host, vmid)
+}
+
+func TestScaleInDestroysLXCBeforeDeletingNode(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Scaler.MinNodes = 1
+
+	var order []string
+	k8sClient := &orderRecordingK8s{MockClient: k8s.NewMockClient(), events: &order}
+	pveClient := &orderRecordingProxmox{MockClient: proxmox.NewMockClient(), events: &order}
+	metricsClient := metrics.NewMockClient()
+	reg := bootstrap.NewRegistry(cfg.Bootstrap.SharedSecret, cfg.Bootstrap.PendingTTL)
+	hub := NewEventHub()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	ctrl := NewController(logger, cfg, k8sClient, pveClient, metricsClient, reg, hub)
+
+	if err := ctrl.ManualScaleIn(context.Background()); err != nil {
+		t.Fatalf("ManualScaleIn failed: %v", err)
+	}
+
+	want := []string{"cordon", "drain", "destroy_lxc", "delete_node"}
+	if len(order) != len(want) {
+		t.Fatalf("unexpected step count: got %v, want %v", order, want)
+	}
+	for i := range want {
+		if order[i] != want[i] {
+			t.Fatalf("unexpected teardown order: got %v, want %v", order, want)
+		}
+	}
+}

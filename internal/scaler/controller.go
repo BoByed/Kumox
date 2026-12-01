@@ -423,13 +423,13 @@ func (c *Controller) checkAndHealUnhealthy(
 			Message:  fmt.Sprintf("Auto-healing NotReady node %s (VMID %d on %s)", w.Name, w.VMID, w.ProxmoxHost),
 		})
 
-		_ = c.k8s.DeleteNode(ctx, w.Name)
 		if w.VMID > 0 {
 			if err := c.proxmox.DestroyLXC(ctx, w.ProxmoxHost, w.VMID); err != nil {
 				c.emitError("Auto-heal failed to destroy LXC", err)
 				return true, err
 			}
 		}
+		_ = c.k8s.DeleteNode(ctx, w.Name)
 		// Trigger replacement node if below MaxNodes
 		if len(workers)-1 < sc.MaxNodes {
 			if err := c.scaleOut(ctx, sc, hosts, fmt.Sprintf("auto-heal replacement for %s", w.Name)); err != nil {
@@ -629,15 +629,15 @@ func (c *Controller) scaleInLocked(ctx context.Context, workers []model.WorkerNo
 		cancel()
 		return err
 	}
-	if err := c.k8s.DeleteNode(ctx, target.Name); err != nil {
-		c.emitError(fmt.Sprintf("Failed to delete node %s from Kubernetes", target.Name), err)
-		return err
-	}
 	if target.VMID > 0 {
 		if err := c.proxmox.DestroyLXC(ctx, target.ProxmoxHost, target.VMID); err != nil {
 			c.emitError(fmt.Sprintf("Failed to destroy LXC %d on %s", target.VMID, target.ProxmoxHost), err)
 			return err
 		}
+	}
+	if err := c.k8s.DeleteNode(ctx, target.Name); err != nil {
+		c.emitError(fmt.Sprintf("Failed to delete node %s from Kubernetes", target.Name), err)
+		return err
 	}
 
 	c.stability.RecordScaleAction()
