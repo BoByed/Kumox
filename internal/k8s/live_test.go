@@ -212,6 +212,65 @@ func TestLiveClientPDBCheckCordonLabelAndWaitReady(t *testing.T) {
 	}
 }
 
+func TestLiveClientCanSafelyDrainPDBMaxUnavailable1(t *testing.T) {
+	cs := fake.NewSimpleClientset(
+		&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "web-1",
+				Namespace: "default",
+				Labels:    map[string]string{"app": "web"},
+			},
+			Spec:   corev1.PodSpec{NodeName: "k8s-worker-205"},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		},
+		&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "web-2",
+				Namespace: "default",
+				Labels:    map[string]string{"app": "web"},
+			},
+			Spec:   corev1.PodSpec{NodeName: "k8s-worker-205"},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		},
+		&policyv1.PodDisruptionBudget{
+			ObjectMeta: metav1.ObjectMeta{Name: "web-pdb", Namespace: "default"},
+			Spec: policyv1.PodDisruptionBudgetSpec{
+				Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}},
+			},
+			Status: policyv1.PodDisruptionBudgetStatus{DisruptionsAllowed: 1},
+		},
+	)
+
+	client := NewLiveClientFromInterface(cs, nil, config.KubernetesConfig{})
+
+	// 2 matching pods on node with maxUnavailable=1 (DisruptionsAllowed=1) -> allowed to drain incrementally
+	safe, err := client.CanSafelyDrainPDB(context.Background(), "k8s-worker-205")
+	if err != nil {
+		t.Fatalf("CanSafelyDrainPDB failed: %v", err)
+	}
+	if !safe {
+		t.Fatal("expected PDB with DisruptionsAllowed=1 to allow incremental drain even with 2 pods on node")
+	}
+
+	// Update DisruptionsAllowed to 0 -> blocked
+	pdb, err := cs.PolicyV1().PodDisruptionBudgets("default").Get(context.Background(), "web-pdb", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("Get PDB failed: %v", err)
+	}
+	pdb.Status.DisruptionsAllowed = 0
+	if _, err := cs.PolicyV1().PodDisruptionBudgets("default").UpdateStatus(context.Background(), pdb, metav1.UpdateOptions{}); err != nil {
+		t.Fatalf("UpdateStatus PDB failed: %v", err)
+	}
+
+	safe, err = client.CanSafelyDrainPDB(context.Background(), "k8s-worker-205")
+	if err != nil {
+		t.Fatalf("CanSafelyDrainPDB failed: %v", err)
+	}
+	if safe {
+		t.Fatal("expected PDB with DisruptionsAllowed=0 to block drain")
+	}
+}
+
 func generateTestCAPEM(t *testing.T) []byte {
 	t.Helper()
 	key, err := rsa.GenerateKey(rand.Reader, 2048)

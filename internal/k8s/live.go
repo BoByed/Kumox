@@ -279,7 +279,7 @@ func (c *LiveClient) CanSafelyDrainPDB(ctx context.Context, nodeName string) (bo
 					matched++
 				}
 			}
-			if matched > 0 && int32(matched) > pdb.Status.DisruptionsAllowed {
+			if matched > 0 && pdb.Status.DisruptionsAllowed < 1 {
 				return false, nil
 			}
 		}
