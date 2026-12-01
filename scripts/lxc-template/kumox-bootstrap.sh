@@ -4,7 +4,7 @@ set -euo pipefail
 # Pull-based Kubernetes Worker Bootstrap Script for Proxmox LXC Template
 # Embedded inside /usr/local/bin/kumox-bootstrap.sh before converting container to template.
 
-KUMOX_URL="${KUMOX_URL:-http://192.168.31.10:8080/api/internal/bootstrap}"
+KUMOX_URL="${KUMOX_URL:-http://[KUMOX_IP_ADDRESS]/api/internal/bootstrap}"
 BOOTSTRAP_SECRET="${BOOTSTRAP_SECRET:-CHANGE_ME_BOOTSTRAP_SECRET}"
 HOSTNAME="$(hostname)"
 
