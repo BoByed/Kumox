@@ -34,7 +34,8 @@ for attempt in $(seq 1 30); do
       kubeadm join "$APISERVER" \
         --token "$TOKEN" \
         --discovery-token-ca-cert-hash "$CA_HASH" \
-        --node-name "$HOSTNAME"
+        --node-name "$HOSTNAME" \
+        --ignore-preflight-errors=SystemVerification
       exit 0
     fi
     echo "Unexpected 200 payload from $KUMOX_URL: $(cat "$TMP_BODY")" >&2
