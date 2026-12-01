@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -20,14 +22,15 @@ import (
 
 // Server exposes REST, SSE, and pull-based bootstrap HTTP endpoints for Kumox.
 type Server struct {
-	appCtx     context.Context
-	logger     *slog.Logger
-	cfg        *config.Config
-	controller *scaler.Controller
-	events     *scaler.EventHub
-	bootstrap  *bootstrap.Registry
-	k8s        k8s.Client
-	httpServer *http.Server
+	appCtx      context.Context
+	logger      *slog.Logger
+	cfg         *config.Config
+	controller  *scaler.Controller
+	events      *scaler.EventHub
+	bootstrap   *bootstrap.Registry
+	k8s         k8s.Client
+	embeddedWeb fs.FS
+	httpServer  *http.Server
 }
 
 // BootstrapRequest is sent by newly booted LXC nodes requesting join credentials.
@@ -283,6 +286,12 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// SetEmbeddedWeb attaches an embedded frontend filesystem (e.g., web.DistFS())
+// used when no static_dir build exists on disk.
+func (s *Server) SetEmbeddedWeb(fsys fs.FS) {
+	s.embeddedWeb = fsys
+}
+
 func (s *Server) handleStaticOrFallback() http.Handler {
 	staticDir := s.cfg.Server.StaticDir
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -291,6 +300,7 @@ func (s *Server) handleStaticOrFallback() http.Handler {
 			return
 		}
 
+		// 1. Disk override when static_dir/index.html is present
 		indexPath := filepath.Join(staticDir, "index.html")
 		if info, err := os.Stat(indexPath); err == nil && !info.IsDir() {
 			cleanRel := filepath.Clean(strings.TrimPrefix(r.URL.Path, "/"))
@@ -301,6 +311,26 @@ func (s *Server) handleStaticOrFallback() http.Handler {
 			}
 			http.ServeFile(w, r, indexPath)
 			return
+		}
+
+		// 2. Embedded frontend fallback
+		if s.embeddedWeb != nil {
+			if _, err := fs.Stat(s.embeddedWeb, "index.html"); err == nil {
+				relPath := strings.TrimPrefix(path.Clean("/"+r.URL.Path), "/")
+				if relPath != "" && relPath != "index.html" {
+					if info, err := fs.Stat(s.embeddedWeb, relPath); err == nil && !info.IsDir() {
+						http.FileServer(http.FS(s.embeddedWeb)).ServeHTTP(w, r)
+						return
+					}
+				}
+				indexData, err := fs.ReadFile(s.embeddedWeb, "index.html")
+				if err == nil {
+					w.Header().Set("Content-Type", "text/html; charset=utf-8")
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write(indexData)
+					return
+				}
+			}
 		}
 
 		writeJSON(w, http.StatusOK, map[string]any{

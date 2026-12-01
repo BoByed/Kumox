@@ -8,7 +8,9 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"kumox/internal/bootstrap"
@@ -103,5 +105,52 @@ func TestBootstrapEndpointAuthPendingAndSuccess(t *testing.T) {
 	}
 	if resp.APIServer != "192.168.31.187:6443" || resp.Token == "" || resp.CACertHash == "" {
 		t.Fatalf("unexpected bootstrap response: %+v", resp)
+	}
+}
+
+func TestEmbeddedStaticServing(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Server.StaticDir = t.TempDir() // Empty dir so embedded UI must be used
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	k8sClient := k8s.NewMockClient()
+	pveClient := proxmox.NewMockClient()
+	metricsClient := metrics.NewMockClient()
+	reg := bootstrap.NewRegistry(cfg.Bootstrap.SharedSecret, cfg.Bootstrap.PendingTTL)
+	hub := scaler.NewEventHub()
+	ctrl := scaler.NewController(logger, cfg, k8sClient, pveClient, metricsClient, reg, hub)
+	srv := NewServer(context.Background(), logger, cfg, ctrl, hub, reg, k8sClient)
+
+	srv.SetEmbeddedWeb(fstest.MapFS{
+		"index.html":    {Data: []byte("<html><body>Kumox Embedded UI</body></html>")},
+		"assets/app.js": {Data: []byte("console.log('kumox');")},
+	})
+
+	// 1. Root serves index.html
+	recRoot := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recRoot, httptest.NewRequest(http.MethodGet, "/", nil))
+	if recRoot.Code != http.StatusOK || !strings.Contains(recRoot.Body.String(), "Kumox Embedded UI") {
+		t.Fatalf("expected embedded index.html on /, got %d: %s", recRoot.Code, recRoot.Body.String())
+	}
+
+	// 2. Asset serves exact file
+	recAsset := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recAsset, httptest.NewRequest(http.MethodGet, "/assets/app.js", nil))
+	if recAsset.Code != http.StatusOK || !strings.Contains(recAsset.Body.String(), "console.log('kumox')") {
+		t.Fatalf("expected embedded asset on /assets/app.js, got %d: %s", recAsset.Code, recAsset.Body.String())
+	}
+
+	// 3. Unknown non-API route falls back to index.html (SPA routing)
+	recSPA := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recSPA, httptest.NewRequest(http.MethodGet, "/some/spa/route", nil))
+	if recSPA.Code != http.StatusOK || !strings.Contains(recSPA.Body.String(), "Kumox Embedded UI") {
+		t.Fatalf("expected SPA fallback index.html, got %d: %s", recSPA.Code, recSPA.Body.String())
+	}
+
+	// 4. Unknown /api/ route returns 404
+	recAPI := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recAPI, httptest.NewRequest(http.MethodGet, "/api/nonexistent", nil))
+	if recAPI.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown /api/ route, got %d", recAPI.Code)
 	}
 }

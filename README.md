@@ -79,15 +79,13 @@ In `mode: live` ([internal/k8s/live.go](internal/k8s/live.go)), credentials are 
 ### Recommended Linux CT Deployment Layout (`/opt/kumox`)
 ```text
 /opt/kumox/
-├── kumox-linux
-├── configs/
-│   ├── kumox.yaml
-│   └── kubernetes-admin.conf
-└── web/
-    └── dist/        # Copied from web/dist/
+├── kumox-linux      # Single binary with embedded Svelte UI (web/dist)
+└── configs/
+    ├── kumox.yaml
+    └── kubernetes-admin.conf
 ```
 
-> **Note on relative paths:** `server.static_dir` (`./web/dist`) and relative `kubernetes.kubeconfig_path` values are resolved against the process working directory. Either `cd /opt/kumox` before launching `./kumox-linux -config ./configs/kumox.yaml`, or use absolute paths in `kumox.yaml` (e.g., `/opt/kumox/web/dist` and `/opt/kumox/configs/kubernetes-admin.conf`), especially when running under `systemd`.
+> **Note on static UI & relative paths:** The compiled binary (`kumox.exe` / `kumox-linux`) embeds `web/dist/` automatically via `embed.FS`, so copying `web/dist/` is optional (if `server.static_dir/index.html` exists on disk, it overrides the embedded UI). Relative paths such as `kubernetes.kubeconfig_path` are resolved against the process working directory: either `cd /opt/kumox` before launching `./kumox-linux -config ./configs/kumox.yaml`, or use absolute paths in `kumox.yaml` (e.g., `/opt/kumox/configs/kubernetes-admin.conf`), especially when running under `systemd`.
 
 ---
 
@@ -139,17 +137,27 @@ Values from `DefaultConfig()` in [internal/config/config.go](internal/config/con
 
 ## 5. Building, Testing, and Development
 
-### Go Backend & Tests
+### Full Build (`go generate` + `go build`)
+> On a fresh checkout, run `npm install` inside `web/` once before running `go generate ./...`.
+
+**Linux / macOS:**
+```bash
+# Builds web/dist via //go:generate and compiles the binary
+go generate ./... && go build -o bin/kumox ./cmd/kumox
+```
+
+**Windows (PowerShell):**
 ```powershell
 cd e:\Wok\Y4T1\Project\Kumox
 
 # Run all unit tests
 go test -v ./...
 
-# Build Windows binary (.exe)
-go build -o bin\kumox.exe .\cmd\kumox
+# Build web/dist + Windows binary (.exe)
+go generate ./...; go build -o bin\kumox.exe .\cmd\kumox
 
-# Cross-compile Linux (amd64) binary for Ubuntu/Debian CT
+# Build web/dist + cross-compile Linux (amd64) binary for Ubuntu/Debian CT
+go generate ./...
 $env:GOOS="linux"; $env:GOARCH="amd64"
 go build -o bin\kumox-linux .\cmd\kumox
 Remove-Item Env:GOOS, Env:GOARCH
