@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -172,6 +173,85 @@ func Load(path string) (*Config, error) {
 	return cfg, nil
 }
 
+// Clone returns a copy of Config with independent slices and maps.
+func (c *Config) Clone() *Config {
+	if c == nil {
+		return DefaultConfig()
+	}
+	cp := *c
+	if c.Proxmox.Endpoints != nil {
+		cp.Proxmox.Endpoints = append([]string(nil), c.Proxmox.Endpoints...)
+	}
+	if c.Proxmox.AllowedNodes != nil {
+		cp.Proxmox.AllowedNodes = append([]string(nil), c.Proxmox.AllowedNodes...)
+	}
+	if c.Proxmox.TemplateVMIDs != nil {
+		cp.Proxmox.TemplateVMIDs = make(map[string]int, len(c.Proxmox.TemplateVMIDs))
+		for k, v := range c.Proxmox.TemplateVMIDs {
+			cp.Proxmox.TemplateVMIDs[k] = v
+		}
+	}
+	return &cp
+}
+
+// Save validates cfg and atomically writes it as YAML to path, preserving existing file mode.
+func Save(path string, cfg *Config) error {
+	if path == "" {
+		return errors.New("config path must not be empty")
+	}
+	if cfg == nil {
+		return errors.New("config must not be nil")
+	}
+	if err := cfg.Validate(); err != nil {
+		return err
+	}
+
+	data, err := yaml.Marshal(cfg)
+	if err != nil {
+		return fmt.Errorf("marshal config: %w", err)
+	}
+
+	mode := os.FileMode(0o600)
+	if info, err := os.Stat(path); err == nil {
+		mode = info.Mode().Perm()
+	}
+
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".kumox-config-*.yaml")
+	if err != nil {
+		return fmt.Errorf("create temp config file: %w", err)
+	}
+	tmpPath := tmp.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("write temp config file: %w", err)
+	}
+	if err := tmp.Chmod(mode); err != nil {
+		// Best-effort on platforms where Chmod on temp file may be unsupported.
+		_ = err
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close temp config file: %w", err)
+	}
+
+	if err := os.Rename(tmpPath, path); err != nil {
+		// Fallback for Windows when replacing an existing target file.
+		if writeErr := os.WriteFile(path, data, mode); writeErr != nil {
+			return fmt.Errorf("replace config %q: %w", path, err)
+		}
+		return nil
+	}
+	cleanupTmp = false
+	return nil
+}
+
 // Validate verifies that configuration values are consistent and within bounds.
 func (c *Config) Validate() error {
 	if c.Mode != "mock" && c.Mode != "live" {
@@ -183,11 +263,29 @@ func (c *Config) Validate() error {
 	if err := c.Scaler.Validate(); err != nil {
 		return err
 	}
+	if c.Proxmox.TemplateVMID <= 0 {
+		return errors.New("proxmox.template_vmid must be > 0")
+	}
 	if c.Proxmox.VMIDRangeStart <= 0 || c.Proxmox.VMIDRangeEnd < c.Proxmox.VMIDRangeStart {
 		return errors.New("proxmox vmid range is invalid")
 	}
 	if c.Proxmox.WorkerNamePrefix == "" {
 		return errors.New("proxmox.worker_name_prefix must not be empty")
+	}
+	if c.Proxmox.NetworkBridge == "" {
+		return errors.New("proxmox.network_bridge must not be empty")
+	}
+	if c.Proxmox.Storage == "" {
+		return errors.New("proxmox.storage must not be empty")
+	}
+	if c.Proxmox.Cores <= 0 {
+		return errors.New("proxmox.cores must be > 0")
+	}
+	if c.Proxmox.MemoryMB < 256 {
+		return errors.New("proxmox.memory_mb must be >= 256")
+	}
+	if c.Proxmox.DiskGB <= 0 {
+		return errors.New("proxmox.disk_gb must be > 0")
 	}
 	if c.Mode == "live" {
 		if len(c.Proxmox.Endpoints) == 0 {

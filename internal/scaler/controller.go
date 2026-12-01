@@ -31,10 +31,13 @@ type Controller struct {
 	events    *EventHub
 	stability *StabilityTracker
 
-	cfgMu  sync.RWMutex
-	mode   string
-	scaler config.ScalerConfig
-	pveCfg config.ProxmoxConfig
+	cfgMu          sync.RWMutex
+	mode           string
+	fullCfg        *config.Config
+	configPath     string
+	scaler         config.ScalerConfig
+	pveCfg         config.ProxmoxConfig
+	pollIntervalCh chan time.Duration
 
 	scaleMu         sync.Mutex
 	scalingInFlight bool
@@ -61,16 +64,18 @@ func NewController(
 	}
 
 	c := &Controller{
-		logger:    logger,
-		k8s:       k8sClient,
-		proxmox:   pveClient,
-		metrics:   metricsClient,
-		bootstrap: bootstrapReg,
-		events:    events,
-		stability: NewStabilityTracker(),
-		mode:      cfg.Mode,
-		scaler:    cfg.Scaler,
-		pveCfg:    cfg.Proxmox,
+		logger:         logger,
+		k8s:            k8sClient,
+		proxmox:        pveClient,
+		metrics:        metricsClient,
+		bootstrap:      bootstrapReg,
+		events:         events,
+		stability:      NewStabilityTracker(),
+		mode:           cfg.Mode,
+		fullCfg:        cfg.Clone(),
+		scaler:         cfg.Scaler,
+		pveCfg:         cfg.Proxmox,
+		pollIntervalCh: make(chan time.Duration, 1),
 	}
 	c.events.Publish(model.ScalingEvent{
 		Type:    model.EventInfo,
@@ -94,6 +99,11 @@ func (c *Controller) Run(ctx context.Context) {
 		case <-ctx.Done():
 			c.logger.Info("autoscaler control loop stopped")
 			return
+		case newInterval := <-c.pollIntervalCh:
+			if newInterval > 0 {
+				ticker.Reset(newInterval)
+				c.logger.Info("updated controller polling interval", "interval", newInterval)
+			}
 		case <-ticker.C:
 			if err := c.Step(ctx); err != nil {
 				c.logger.Warn("controller step failed", "err", err)
@@ -351,6 +361,13 @@ func (c *Controller) Snapshot() model.ControllerStatus {
 	return st
 }
 
+// SetConfigPath sets the YAML file path used to persist runtime configuration updates.
+func (c *Controller) SetConfigPath(path string) {
+	c.cfgMu.Lock()
+	defer c.cfgMu.Unlock()
+	c.configPath = path
+}
+
 // GetScalerConfig returns a thread-safe copy of the active ScalerConfig.
 func (c *Controller) GetScalerConfig() config.ScalerConfig {
 	c.cfgMu.RLock()
@@ -358,44 +375,168 @@ func (c *Controller) GetScalerConfig() config.ScalerConfig {
 	return c.scaler
 }
 
-// UpdateRuntimeConfig validates and applies partial runtime configuration updates.
+// GetProxmoxConfig returns a thread-safe copy of the active ProxmoxConfig.
+func (c *Controller) GetProxmoxConfig() config.ProxmoxConfig {
+	c.cfgMu.RLock()
+	defer c.cfgMu.RUnlock()
+	return c.pveCfg
+}
+
+// GetEditableConfig returns the editable subset of configuration without exposing secrets.
+func (c *Controller) GetEditableConfig() model.EditableConfigResponse {
+	c.cfgMu.RLock()
+	defer c.cfgMu.RUnlock()
+
+	return model.EditableConfigResponse{
+		ConfigPath: c.configPath,
+		Persisted:  c.configPath != "",
+		Scaler: model.EditableScalerConfig{
+			Enabled:                         c.scaler.Enabled,
+			Strategy:                        c.scaler.Strategy,
+			MinNodes:                        c.scaler.MinNodes,
+			MaxNodes:                        c.scaler.MaxNodes,
+			ScaleUpCPUThreshold:             c.scaler.ScaleUpCPUThreshold,
+			ScaleUpMemoryThreshold:          c.scaler.ScaleUpMemoryThreshold,
+			ScaleDownCPUThreshold:           c.scaler.ScaleDownCPUThreshold,
+			ScaleDownMemoryThreshold:        c.scaler.ScaleDownMemoryThreshold,
+			PollingIntervalSec:              int(c.scaler.PollingInterval.Seconds()),
+			CooldownPeriodSec:               int(c.scaler.CooldownPeriod.Seconds()),
+			ScaleDownStabilizationWindowSec: int(c.scaler.ScaleDownStabilizationWindow.Seconds()),
+			NotReadyTimeoutSec:              int(c.scaler.NotReadyTimeout.Seconds()),
+			JoinReadyTimeoutSec:             int(c.scaler.JoinReadyTimeout.Seconds()),
+			ConsolidationHostMaxUtilization: c.scaler.ConsolidationHostMaxUtilization,
+			MaxJoinRetries:                  c.scaler.MaxJoinRetries,
+		},
+		Proxmox: model.EditableProxmoxConfig{
+			TemplateVMID:     c.pveCfg.TemplateVMID,
+			VMIDRangeStart:   c.pveCfg.VMIDRangeStart,
+			VMIDRangeEnd:     c.pveCfg.VMIDRangeEnd,
+			WorkerNamePrefix: c.pveCfg.WorkerNamePrefix,
+			NetworkBridge:    c.pveCfg.NetworkBridge,
+			Storage:          c.pveCfg.Storage,
+			Cores:            c.pveCfg.Cores,
+			MemoryMB:         c.pveCfg.MemoryMB,
+			DiskGB:           c.pveCfg.DiskGB,
+		},
+	}
+}
+
+// UpdateRuntimeConfig validates, persists (if configPath is set), and applies runtime updates.
 func (c *Controller) UpdateRuntimeConfig(update model.RuntimeConfigUpdate) error {
 	c.cfgMu.Lock()
-	next := c.scaler
+	nextFull := c.fullCfg.Clone()
+	prevInterval := c.scaler.PollingInterval
+
 	if update.Enabled != nil {
-		next.Enabled = *update.Enabled
+		nextFull.Scaler.Enabled = *update.Enabled
 	}
 	if update.Strategy != nil {
-		next.Strategy = *update.Strategy
+		nextFull.Scaler.Strategy = *update.Strategy
 	}
 	if update.MinNodes != nil {
-		next.MinNodes = *update.MinNodes
+		nextFull.Scaler.MinNodes = *update.MinNodes
 	}
 	if update.MaxNodes != nil {
-		next.MaxNodes = *update.MaxNodes
+		nextFull.Scaler.MaxNodes = *update.MaxNodes
 	}
 	if update.ScaleUpCPUThreshold != nil {
-		next.ScaleUpCPUThreshold = *update.ScaleUpCPUThreshold
+		nextFull.Scaler.ScaleUpCPUThreshold = *update.ScaleUpCPUThreshold
 	}
 	if update.ScaleUpMemoryThreshold != nil {
-		next.ScaleUpMemoryThreshold = *update.ScaleUpMemoryThreshold
+		nextFull.Scaler.ScaleUpMemoryThreshold = *update.ScaleUpMemoryThreshold
 	}
 	if update.ScaleDownCPUThreshold != nil {
-		next.ScaleDownCPUThreshold = *update.ScaleDownCPUThreshold
+		nextFull.Scaler.ScaleDownCPUThreshold = *update.ScaleDownCPUThreshold
 	}
 	if update.ScaleDownMemoryThreshold != nil {
-		next.ScaleDownMemoryThreshold = *update.ScaleDownMemoryThreshold
+		nextFull.Scaler.ScaleDownMemoryThreshold = *update.ScaleDownMemoryThreshold
 	}
-	if err := next.Validate(); err != nil {
+	if update.PollingIntervalSec != nil {
+		nextFull.Scaler.PollingInterval = time.Duration(*update.PollingIntervalSec) * time.Second
+	}
+	if update.CooldownPeriodSec != nil {
+		nextFull.Scaler.CooldownPeriod = time.Duration(*update.CooldownPeriodSec) * time.Second
+	}
+	if update.ScaleDownStabilizationWindowSec != nil {
+		nextFull.Scaler.ScaleDownStabilizationWindow = time.Duration(*update.ScaleDownStabilizationWindowSec) * time.Second
+	}
+	if update.NotReadyTimeoutSec != nil {
+		nextFull.Scaler.NotReadyTimeout = time.Duration(*update.NotReadyTimeoutSec) * time.Second
+	}
+	if update.JoinReadyTimeoutSec != nil {
+		nextFull.Scaler.JoinReadyTimeout = time.Duration(*update.JoinReadyTimeoutSec) * time.Second
+	}
+	if update.ConsolidationHostMaxUtilization != nil {
+		nextFull.Scaler.ConsolidationHostMaxUtilization = *update.ConsolidationHostMaxUtilization
+	}
+	if update.MaxJoinRetries != nil {
+		nextFull.Scaler.MaxJoinRetries = *update.MaxJoinRetries
+	}
+
+	if update.TemplateVMID != nil {
+		nextFull.Proxmox.TemplateVMID = *update.TemplateVMID
+	}
+	if update.VMIDRangeStart != nil {
+		nextFull.Proxmox.VMIDRangeStart = *update.VMIDRangeStart
+	}
+	if update.VMIDRangeEnd != nil {
+		nextFull.Proxmox.VMIDRangeEnd = *update.VMIDRangeEnd
+	}
+	if update.WorkerNamePrefix != nil {
+		nextFull.Proxmox.WorkerNamePrefix = *update.WorkerNamePrefix
+	}
+	if update.NetworkBridge != nil {
+		nextFull.Proxmox.NetworkBridge = *update.NetworkBridge
+	}
+	if update.Storage != nil {
+		nextFull.Proxmox.Storage = *update.Storage
+	}
+	if update.Cores != nil {
+		nextFull.Proxmox.Cores = *update.Cores
+	}
+	if update.MemoryMB != nil {
+		nextFull.Proxmox.MemoryMB = *update.MemoryMB
+	}
+	if update.DiskGB != nil {
+		nextFull.Proxmox.DiskGB = *update.DiskGB
+	}
+
+	if err := nextFull.Validate(); err != nil {
 		c.cfgMu.Unlock()
 		return err
 	}
-	c.scaler = next
+	if c.configPath != "" {
+		if err := config.Save(c.configPath, nextFull); err != nil {
+			c.cfgMu.Unlock()
+			return fmt.Errorf("save config %q: %w", c.configPath, err)
+		}
+	}
+
+	c.fullCfg = nextFull
+	c.scaler = nextFull.Scaler
+	c.pveCfg = nextFull.Proxmox
+	savedPath := c.configPath
+	newInterval := nextFull.Scaler.PollingInterval
 	c.cfgMu.Unlock()
 
+	if newInterval != prevInterval && c.pollIntervalCh != nil {
+		select {
+		case <-c.pollIntervalCh:
+		default:
+		}
+		select {
+		case c.pollIntervalCh <- newInterval:
+		default:
+		}
+	}
+
+	scope := "in-memory"
+	if savedPath != "" {
+		scope = fmt.Sprintf("saved to %s", savedPath)
+	}
 	c.events.Publish(model.ScalingEvent{
 		Type:    model.EventConfigPatch,
-		Message: fmt.Sprintf("Updated runtime config: enabled=%v strategy=%s min=%d max=%d", next.Enabled, next.Strategy, next.MinNodes, next.MaxNodes),
+		Message: fmt.Sprintf("Updated runtime config (%s): enabled=%v strategy=%s min=%d max=%d", scope, nextFull.Scaler.Enabled, nextFull.Scaler.Strategy, nextFull.Scaler.MinNodes, nextFull.Scaler.MaxNodes),
 	})
 	return nil
 }
@@ -465,13 +606,14 @@ func (c *Controller) scaleOutLocked(ctx context.Context, sc config.ScalerConfig,
 			return err
 		}
 
-		vmid, err := c.proxmox.NextAvailableVMID(ctx, c.pveCfg.VMIDRangeStart, c.pveCfg.VMIDRangeEnd)
+		pve := c.GetProxmoxConfig()
+		vmid, err := c.proxmox.NextAvailableVMID(ctx, pve.VMIDRangeStart, pve.VMIDRangeEnd)
 		if err != nil {
 			c.emitError("Failed to allocate VMID", err)
 			return err
 		}
 
-		hostname := fmt.Sprintf("%s-%d", c.pveCfg.WorkerNamePrefix, vmid)
+		hostname := fmt.Sprintf("%s-%d", pve.WorkerNamePrefix, vmid)
 		c.bootstrap.RegisterPending(hostname, vmid, targetHost.Name)
 
 		c.logger.Info("starting scale-out LXC provisioning",
@@ -492,14 +634,14 @@ func (c *Controller) scaleOutLocked(ctx context.Context, sc config.ScalerConfig,
 
 		err = c.proxmox.CloneAndStartLXC(ctx, proxmox.CloneOptions{
 			Host:         targetHost.Name,
-			TemplateVMID: c.pveCfg.TemplateVMID,
+			TemplateVMID: pve.TemplateVMID,
 			NewVMID:      vmid,
 			Hostname:     hostname,
-			Bridge:       c.pveCfg.NetworkBridge,
-			Storage:      c.pveCfg.Storage,
-			Cores:        c.pveCfg.Cores,
-			MemoryMB:     c.pveCfg.MemoryMB,
-			DiskGB:       c.pveCfg.DiskGB,
+			Bridge:       pve.NetworkBridge,
+			Storage:      pve.Storage,
+			Cores:        pve.Cores,
+			MemoryMB:     pve.MemoryMB,
+			DiskGB:       pve.DiskGB,
 		})
 		if err != nil {
 			c.bootstrap.RemovePending(hostname)

@@ -85,16 +85,72 @@ type PendingBootstrap struct {
 	ExpiresAt time.Time `json:"expires_at"`
 }
 
+// EditableScalerConfig represents scaler settings exposed to the Web UI in seconds.
+type EditableScalerConfig struct {
+	Enabled                         bool         `json:"enabled"`
+	Strategy                        StrategyType `json:"strategy"`
+	MinNodes                        int          `json:"min_nodes"`
+	MaxNodes                        int          `json:"max_nodes"`
+	ScaleUpCPUThreshold             float64      `json:"scale_up_cpu_threshold"`
+	ScaleUpMemoryThreshold          float64      `json:"scale_up_memory_threshold"`
+	ScaleDownCPUThreshold           float64      `json:"scale_down_cpu_threshold"`
+	ScaleDownMemoryThreshold        float64      `json:"scale_down_memory_threshold"`
+	PollingIntervalSec              int          `json:"polling_interval_sec"`
+	CooldownPeriodSec               int          `json:"cooldown_period_sec"`
+	ScaleDownStabilizationWindowSec int          `json:"scale_down_stabilization_window_sec"`
+	NotReadyTimeoutSec              int          `json:"not_ready_timeout_sec"`
+	JoinReadyTimeoutSec             int          `json:"join_ready_timeout_sec"`
+	ConsolidationHostMaxUtilization float64      `json:"consolidation_host_max_utilization"`
+	MaxJoinRetries                  int          `json:"max_join_retries"`
+}
+
+// EditableProxmoxConfig represents non-secret worker provisioning settings editable in the Web UI.
+type EditableProxmoxConfig struct {
+	TemplateVMID     int    `json:"template_vmid"`
+	VMIDRangeStart   int    `json:"vmid_range_start"`
+	VMIDRangeEnd     int    `json:"vmid_range_end"`
+	WorkerNamePrefix string `json:"worker_name_prefix"`
+	NetworkBridge    string `json:"network_bridge"`
+	Storage          string `json:"storage"`
+	Cores            int    `json:"cores"`
+	MemoryMB         int    `json:"memory_mb"`
+	DiskGB           int    `json:"disk_gb"`
+}
+
+// EditableConfigResponse is returned by GET /api/config without exposing secrets.
+type EditableConfigResponse struct {
+	ConfigPath string                `json:"config_path"`
+	Persisted  bool                  `json:"persisted"`
+	Scaler     EditableScalerConfig  `json:"scaler"`
+	Proxmox    EditableProxmoxConfig `json:"proxmox"`
+}
+
 // RuntimeConfigUpdate represents partial runtime updates allowed via PATCH /api/config.
 type RuntimeConfigUpdate struct {
-	Enabled                  *bool         `json:"enabled,omitempty"`
-	Strategy                 *StrategyType `json:"strategy,omitempty"`
-	MinNodes                 *int          `json:"min_nodes,omitempty"`
-	MaxNodes                 *int          `json:"max_nodes,omitempty"`
-	ScaleUpCPUThreshold      *float64      `json:"scale_up_cpu_threshold,omitempty"`
-	ScaleUpMemoryThreshold   *float64      `json:"scale_up_memory_threshold,omitempty"`
-	ScaleDownCPUThreshold    *float64      `json:"scale_down_cpu_threshold,omitempty"`
-	ScaleDownMemoryThreshold *float64      `json:"scale_down_memory_threshold,omitempty"`
+	Enabled                         *bool         `json:"enabled,omitempty"`
+	Strategy                        *StrategyType `json:"strategy,omitempty"`
+	MinNodes                        *int          `json:"min_nodes,omitempty"`
+	MaxNodes                        *int          `json:"max_nodes,omitempty"`
+	ScaleUpCPUThreshold             *float64      `json:"scale_up_cpu_threshold,omitempty"`
+	ScaleUpMemoryThreshold          *float64      `json:"scale_up_memory_threshold,omitempty"`
+	ScaleDownCPUThreshold           *float64      `json:"scale_down_cpu_threshold,omitempty"`
+	ScaleDownMemoryThreshold        *float64      `json:"scale_down_memory_threshold,omitempty"`
+	PollingIntervalSec              *int          `json:"polling_interval_sec,omitempty"`
+	CooldownPeriodSec               *int          `json:"cooldown_period_sec,omitempty"`
+	ScaleDownStabilizationWindowSec *int          `json:"scale_down_stabilization_window_sec,omitempty"`
+	NotReadyTimeoutSec              *int          `json:"not_ready_timeout_sec,omitempty"`
+	JoinReadyTimeoutSec             *int          `json:"join_ready_timeout_sec,omitempty"`
+	ConsolidationHostMaxUtilization *float64      `json:"consolidation_host_max_utilization,omitempty"`
+	MaxJoinRetries                  *int          `json:"max_join_retries,omitempty"`
+	TemplateVMID                    *int          `json:"template_vmid,omitempty"`
+	VMIDRangeStart                  *int          `json:"vmid_range_start,omitempty"`
+	VMIDRangeEnd                    *int          `json:"vmid_range_end,omitempty"`
+	WorkerNamePrefix                *string       `json:"worker_name_prefix,omitempty"`
+	NetworkBridge                   *string       `json:"network_bridge,omitempty"`
+	Storage                         *string       `json:"storage,omitempty"`
+	Cores                           *int          `json:"cores,omitempty"`
+	MemoryMB                        *int          `json:"memory_mb,omitempty"`
+	DiskGB                          *int          `json:"disk_gb,omitempty"`
 }
 
 // ControllerStatus is the unified state snapshot returned to the dashboard and SSE stream.

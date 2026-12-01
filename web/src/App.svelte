@@ -1,4 +1,5 @@
 <script lang="ts">
+  import ConfigEditor from './lib/ConfigEditor.svelte';
   import {
     fetchState,
     patchConfig,
@@ -11,6 +12,7 @@
   let status = $state<ControllerStatus | null>(null);
   let sseConnected = $state(false);
   let busy = $state(false);
+  let showConfigEditor = $state(false);
   let errorBanner = $state<string | null>(null);
 
   const workers = $derived(status?.workers ?? []);
@@ -226,53 +228,67 @@
     </section>
 
     <!-- Strategy & Manual Controls -->
-    <section class="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-slate-800 bg-slate-900/60 p-5">
-      <div class="space-y-1">
-        <h2 class="text-sm font-semibold text-slate-200">Allocation Strategy & Manual Override</h2>
-        <p class="text-xs text-slate-400">
-          Thresholds: Up &gt; {status?.scale_up_cpu_threshold ?? 75}% CPU / {status?.scale_up_memory_threshold ?? 75}% Mem ·
-          Down &lt; {status?.scale_down_cpu_threshold ?? 30}% CPU / {status?.scale_down_memory_threshold ?? 30}% Mem
-        </p>
-      </div>
-
-      <div class="flex flex-wrap items-center gap-3">
-        <div class="inline-flex rounded-lg border border-slate-700 bg-slate-950 p-1">
-          <button
-            onclick={() => selectStrategy('balanced')}
-            disabled={!status || busy}
-            class="rounded-md px-3 py-1.5 text-xs font-medium transition {status?.strategy === 'balanced'
-              ? 'bg-sky-500 text-slate-950'
-              : 'text-slate-300 hover:text-white'}"
-          >
-            Balanced
-          </button>
-          <button
-            onclick={() => selectStrategy('consolidation')}
-            disabled={!status || busy}
-            class="rounded-md px-3 py-1.5 text-xs font-medium transition {status?.strategy === 'consolidation'
-              ? 'bg-sky-500 text-slate-950'
-              : 'text-slate-300 hover:text-white'}"
-          >
-            Consolidation
-          </button>
+    <section class="rounded-xl border border-slate-800 bg-slate-900/60 p-5">
+      <div class="flex flex-wrap items-center justify-between gap-4">
+        <div class="space-y-1">
+          <h2 class="text-sm font-semibold text-slate-200">Allocation Strategy & Manual Override</h2>
+          <p class="text-xs text-slate-400">
+            Thresholds: Up &gt; {status?.scale_up_cpu_threshold ?? 75}% CPU / {status?.scale_up_memory_threshold ?? 75}% Mem ·
+            Down &lt; {status?.scale_down_cpu_threshold ?? 30}% CPU / {status?.scale_down_memory_threshold ?? 30}% Mem
+          </p>
         </div>
 
-        <button
-          onclick={handleScaleOut}
-          disabled={!status || busy || status.scaling_in_progress || workers.length >= status.max_nodes}
-          class="rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-emerald-500 disabled:opacity-40"
-        >
-          + Scale Out
-        </button>
+        <div class="flex flex-wrap items-center gap-3">
+          <div class="inline-flex rounded-lg border border-slate-700 bg-slate-950 p-1">
+            <button
+              onclick={() => selectStrategy('balanced')}
+              disabled={!status || busy}
+              class="rounded-md px-3 py-1.5 text-xs font-medium transition {status?.strategy === 'balanced'
+                ? 'bg-sky-500 text-slate-950'
+                : 'text-slate-300 hover:text-white'}"
+            >
+              Balanced
+            </button>
+            <button
+              onclick={() => selectStrategy('consolidation')}
+              disabled={!status || busy}
+              class="rounded-md px-3 py-1.5 text-xs font-medium transition {status?.strategy === 'consolidation'
+                ? 'bg-sky-500 text-slate-950'
+                : 'text-slate-300 hover:text-white'}"
+            >
+              Consolidation
+            </button>
+          </div>
 
-        <button
-          onclick={handleScaleIn}
-          disabled={!status || busy || status.scaling_in_progress || workers.length <= status.min_nodes}
-          class="rounded-lg bg-violet-600 px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-violet-500 disabled:opacity-40"
-        >
-          - Scale In (Safe Drain)
-        </button>
+          <button
+            onclick={handleScaleOut}
+            disabled={!status || busy || status.scaling_in_progress || workers.length >= status.max_nodes}
+            class="rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-emerald-500 disabled:opacity-40"
+          >
+            + Scale Out
+          </button>
+
+          <button
+            onclick={handleScaleIn}
+            disabled={!status || busy || status.scaling_in_progress || workers.length <= status.min_nodes}
+            class="rounded-lg bg-violet-600 px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-violet-500 disabled:opacity-40"
+          >
+            - Scale In (Safe Drain)
+          </button>
+
+          <button
+            onclick={() => (showConfigEditor = !showConfigEditor)}
+            disabled={!status}
+            class="rounded-lg border border-slate-700 bg-slate-800 px-3.5 py-2 text-xs font-semibold text-slate-200 transition hover:bg-slate-700 disabled:opacity-40"
+          >
+            {showConfigEditor ? 'Close Config' : 'Edit Config'}
+          </button>
+        </div>
       </div>
+
+      {#if showConfigEditor}
+        <ConfigEditor onApplied={(next) => (status = next)} />
+      {/if}
     </section>
 
     <!-- Proxmox Hosts + K8s Workers -->

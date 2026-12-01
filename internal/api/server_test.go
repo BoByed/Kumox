@@ -17,6 +17,7 @@ import (
 	"kumox/internal/config"
 	"kumox/internal/k8s"
 	"kumox/internal/metrics"
+	"kumox/internal/model"
 	"kumox/internal/proxmox"
 	"kumox/internal/scaler"
 )
@@ -152,5 +153,53 @@ func TestEmbeddedStaticServing(t *testing.T) {
 	srv.Handler().ServeHTTP(recAPI, httptest.NewRequest(http.MethodGet, "/api/nonexistent", nil))
 	if recAPI.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 for unknown /api/ route, got %d", recAPI.Code)
+	}
+}
+
+func TestGetAndPatchConfigEndpoint(t *testing.T) {
+	srv, _, _ := newTestServer(t, context.Background())
+
+	recGet := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recGet, httptest.NewRequest(http.MethodGet, "/api/config", nil))
+	if recGet.Code != http.StatusOK {
+		t.Fatalf("expected 200 on GET /api/config, got %d", recGet.Code)
+	}
+	if strings.Contains(recGet.Body.String(), "test-bootstrap-secret") {
+		t.Fatal("GET /api/config must never expose secrets")
+	}
+
+	var cfgResp model.EditableConfigResponse
+	if err := json.Unmarshal(recGet.Body.Bytes(), &cfgResp); err != nil {
+		t.Fatalf("decode GET /api/config: %v", err)
+	}
+	if cfgResp.Persisted || cfgResp.Scaler.PollingIntervalSec != 10 || cfgResp.Proxmox.TemplateVMID != 9000 {
+		t.Fatalf("unexpected GET /api/config payload: %+v", cfgResp)
+	}
+
+	// Valid PATCH updates both scaler & proxmox worker fields
+	patchBody := `{"max_nodes":6,"polling_interval_sec":20,"cores":4,"memory_mb":4096}`
+	reqPatch := httptest.NewRequest(http.MethodPatch, "/api/config", bytes.NewBufferString(patchBody))
+	recPatch := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recPatch, reqPatch)
+	if recPatch.Code != http.StatusOK {
+		t.Fatalf("expected 200 on valid PATCH /api/config, got %d: %s", recPatch.Code, recPatch.Body.String())
+	}
+
+	recGet2 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recGet2, httptest.NewRequest(http.MethodGet, "/api/config", nil))
+	var updated model.EditableConfigResponse
+	if err := json.Unmarshal(recGet2.Body.Bytes(), &updated); err != nil {
+		t.Fatalf("decode updated GET /api/config: %v", err)
+	}
+	if updated.Scaler.MaxNodes != 6 || updated.Scaler.PollingIntervalSec != 20 || updated.Proxmox.Cores != 4 || updated.Proxmox.MemoryMB != 4096 {
+		t.Fatalf("expected updated config values, got %+v", updated)
+	}
+
+	// Invalid PATCH returns 400
+	reqBad := httptest.NewRequest(http.MethodPatch, "/api/config", bytes.NewBufferString(`{"scale_down_cpu_threshold":95}`))
+	recBad := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recBad, reqBad)
+	if recBad.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid PATCH /api/config, got %d", recBad.Code)
 	}
 }

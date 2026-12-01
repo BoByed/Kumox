@@ -174,7 +174,7 @@ func (s *Server) handleEventStream(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGetConfig(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, s.controller.GetScalerConfig())
+	writeJSON(w, http.StatusOK, s.controller.GetEditableConfig())
 }
 
 func (s *Server) handlePatchConfig(w http.ResponseWriter, r *http.Request) {

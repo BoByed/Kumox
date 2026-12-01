@@ -60,6 +60,43 @@ export interface PendingBootstrap {
   expires_at: string;
 }
 
+export interface EditableScalerConfig {
+  enabled: boolean;
+  strategy: StrategyType;
+  min_nodes: number;
+  max_nodes: number;
+  scale_up_cpu_threshold: number;
+  scale_up_memory_threshold: number;
+  scale_down_cpu_threshold: number;
+  scale_down_memory_threshold: number;
+  polling_interval_sec: number;
+  cooldown_period_sec: number;
+  scale_down_stabilization_window_sec: number;
+  not_ready_timeout_sec: number;
+  join_ready_timeout_sec: number;
+  consolidation_host_max_utilization: number;
+  max_join_retries: number;
+}
+
+export interface EditableProxmoxConfig {
+  template_vmid: number;
+  vmid_range_start: number;
+  vmid_range_end: number;
+  worker_name_prefix: string;
+  network_bridge: string;
+  storage: string;
+  cores: number;
+  memory_mb: number;
+  disk_gb: number;
+}
+
+export interface EditableConfigResponse {
+  config_path: string;
+  persisted: boolean;
+  scaler: EditableScalerConfig;
+  proxmox: EditableProxmoxConfig;
+}
+
 export interface RuntimeConfigUpdate {
   enabled?: boolean;
   strategy?: StrategyType;
@@ -69,6 +106,22 @@ export interface RuntimeConfigUpdate {
   scale_up_memory_threshold?: number;
   scale_down_cpu_threshold?: number;
   scale_down_memory_threshold?: number;
+  polling_interval_sec?: number;
+  cooldown_period_sec?: number;
+  scale_down_stabilization_window_sec?: number;
+  not_ready_timeout_sec?: number;
+  join_ready_timeout_sec?: number;
+  consolidation_host_max_utilization?: number;
+  max_join_retries?: number;
+  template_vmid?: number;
+  vmid_range_start?: number;
+  vmid_range_end?: number;
+  worker_name_prefix?: string;
+  network_bridge?: string;
+  storage?: string;
+  cores?: number;
+  memory_mb?: number;
+  disk_gb?: number;
 }
 
 export interface ControllerStatus {

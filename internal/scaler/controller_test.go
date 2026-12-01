@@ -5,12 +5,15 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"path/filepath"
 	"testing"
+	"time"
 
 	"kumox/internal/bootstrap"
 	"kumox/internal/config"
 	"kumox/internal/k8s"
 	"kumox/internal/metrics"
+	"kumox/internal/model"
 	"kumox/internal/proxmox"
 )
 
@@ -136,5 +139,69 @@ func TestScaleInDestroysLXCBeforeDeletingNode(t *testing.T) {
 		if order[i] != want[i] {
 			t.Fatalf("unexpected teardown order: got %v, want %v", order, want)
 		}
+	}
+}
+
+func TestUpdateRuntimeConfigPersistsAndApplies(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "kumox.yaml")
+	cfg := config.DefaultConfig()
+	cfg.Proxmox.TokenSecret = "kept-token-secret"
+	cfg.Bootstrap.SharedSecret = "kept-bootstrap-secret"
+	if err := config.Save(cfgPath, cfg); err != nil {
+		t.Fatalf("initial Save failed: %v", err)
+	}
+
+	ctrl := NewController(
+		slog.New(slog.NewTextHandler(io.Discard, nil)),
+		cfg,
+		k8s.NewMockClient(),
+		proxmox.NewMockClient(),
+		metrics.NewMockClient(),
+		bootstrap.NewRegistry(cfg.Bootstrap.SharedSecret, cfg.Bootstrap.PendingTTL),
+		NewEventHub(),
+	)
+	ctrl.SetConfigPath(cfgPath)
+
+	maxNodes := 7
+	pollSec := 15
+	cores := 4
+	tplVMID := 10001
+	if err := ctrl.UpdateRuntimeConfig(model.RuntimeConfigUpdate{
+		MaxNodes:           &maxNodes,
+		PollingIntervalSec: &pollSec,
+		Cores:              &cores,
+		TemplateVMID:       &tplVMID,
+	}); err != nil {
+		t.Fatalf("UpdateRuntimeConfig failed: %v", err)
+	}
+
+	// Verify immediate in-memory apply
+	if got := ctrl.GetScalerConfig(); got.MaxNodes != 7 || got.PollingInterval != 15*time.Second {
+		t.Fatalf("unexpected in-memory scaler config: %+v", got)
+	}
+	editable := ctrl.GetEditableConfig()
+	if !editable.Persisted || editable.Proxmox.Cores != 4 || editable.Proxmox.TemplateVMID != 10001 {
+		t.Fatalf("unexpected editable config: %+v", editable)
+	}
+
+	// Verify persisted to YAML with secrets intact
+	reloaded, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("reload saved config failed: %v", err)
+	}
+	if reloaded.Scaler.MaxNodes != 7 || reloaded.Proxmox.Cores != 4 || reloaded.Proxmox.TemplateVMID != 10001 {
+		t.Fatalf("persisted config mismatch: %+v", reloaded)
+	}
+	if reloaded.Proxmox.TokenSecret != "kept-token-secret" || reloaded.Bootstrap.SharedSecret != "kept-bootstrap-secret" {
+		t.Fatalf("expected secrets preserved in YAML")
+	}
+
+	// Invalid update must fail and leave existing state untouched
+	badDown := 90.0
+	if err := ctrl.UpdateRuntimeConfig(model.RuntimeConfigUpdate{ScaleDownCPUThreshold: &badDown}); err == nil {
+		t.Fatal("expected invalid threshold update to fail")
+	}
+	if got := ctrl.GetScalerConfig(); got.ScaleDownCPUThreshold != 30 {
+		t.Fatalf("expected invalid update not to mutate memory, got %v", got.ScaleDownCPUThreshold)
 	}
 }

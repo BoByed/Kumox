@@ -1,4 +1,9 @@
-import type { ControllerStatus, RuntimeConfigUpdate, ScalingEvent } from './types';
+import type {
+  ControllerStatus,
+  EditableConfigResponse,
+  RuntimeConfigUpdate,
+  ScalingEvent
+} from './types';
 
 async function requestJSON<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
@@ -17,6 +22,10 @@ async function requestJSON<T>(url: string, init?: RequestInit): Promise<T> {
 
 export function fetchState(): Promise<ControllerStatus> {
   return requestJSON<ControllerStatus>('/api/state');
+}
+
+export function fetchConfig(): Promise<EditableConfigResponse> {
+  return requestJSON<EditableConfigResponse>('/api/config');
 }
 
 export function patchConfig(update: RuntimeConfigUpdate): Promise<ControllerStatus> {
